@@ -448,6 +448,19 @@ input, select, textarea { outline: none; }
   box-shadow: 0 10px 30px rgba(0,0,0,.25);
 }
 .toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+/* 带操作（如「撤销」）的 toast：按钮可点，整体改 flex 不换行挤压文案 */
+.toast.has-act { display: flex; align-items: center; gap: 10px; -webkit-line-clamp: unset; }
+.toast.has-act.on { pointer-events: auto; }
+.toast-act { flex: none; background: none; border: 1px solid rgba(255,255,255,.55); color: #fff; border-radius: 999px; padding: 2px 14px; font-size: var(--fs-meta); font-weight: 600; cursor: pointer; }
+.toast-act:active { background: rgba(255,255,255,.18); }
+/* 统计下钻面包屑（「全部 › 分类名」+ 返回统计） */
+.crumb-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 8px 12px; }
+/* 命令面板 */
+.pal-row { padding: 10px 14px 4px; }
+.pal-list { padding: 4px 10px 12px; display: flex; flex-direction: column; }
+.pal-item { display: flex; align-items: center; gap: 10px; padding: 11px 10px; border: 0; background: none; text-align: left; border-radius: 10px; cursor: pointer; font-size: 15px; width: 100%; color: var(--text); }
+.pal-item .pal-sub { margin-left: auto; color: var(--sub); font-size: 12.5px; flex: none; }
+.pal-item.on, .pal-item:hover { background: rgba(47,107,255,.12); }
 
 .lightbox { position: fixed; inset: 0; background: #000; z-index: 90; display: flex; align-items: center; justify-content: center; }
 .lightbox img { max-width: 100%; max-height: 100%; }

@@ -7,7 +7,7 @@ window.App = (function () {
   const $$ = UI.$$
 
   const now = new Date()
-  const VERSION = '1.22.0'
+  const VERSION = '1.23.0'
   const state = {
     /* 运行容器：true 表示页面被微信小程序的 <web-view> 承载。
        小程序的 web-view 里没有地址栏、PWA 安装无意义、OAuth 跳转会被拦截，
@@ -540,6 +540,8 @@ window.App = (function () {
       state.filters.categoryId = id
       state.filters.type = 'expense'
       state.calDay = null
+      /* 标记下钻来源：明细页顶部显示「全部 › 分类名」面包屑，Esc/右滑可返回 */
+      state.drillFrom = 'stats'
       /* 从统计页跳明细一定要落到「列表」视图，否则若首页停在日历上会看不到该分类的流水 */
       state.homeView = 'list'
       if (state.statRange === 'year') state.scope = 'year'
@@ -696,12 +698,22 @@ window.App = (function () {
     }
   }
 
+  /* 统计页下钻 → 返回：清分类筛选并回到统计页（面包屑按钮 / Esc / 右滑共用） */
+  function drillBackToStats() {
+    if (state.drillFrom !== 'stats') return false
+    state.drillFrom = null
+    state.filters.categoryId = null
+    setTab('stats')
+    return true
+  }
+
   let tabMotionVersion = 0, pendingTabTop = null
   function setTab(tab) {
     if (tab === 'add') {
       UI.openEditor(null)
       return
     }
+    if (tab !== 'home') state.drillFrom = null
     const changed = state.tab !== tab, version = ++tabMotionVersion
     if (changed) pendingTabTop = tab
     state.tab = tab
@@ -1046,8 +1058,43 @@ window.App = (function () {
       const sheet = $('#sheet')
       if (sheet && sheet.classList.contains('on')) {
         e.preventDefault(); e.stopImmediatePropagation(); UI.closeSheet()
+        return
+      }
+      /* 统计页下钻到明细后，Esc 等同「返回统计」 */
+      if (state.drillFrom === 'stats' && state.tab === 'home') {
+        e.preventDefault(); e.stopImmediatePropagation(); drillBackToStats()
       }
     })
+    /* 命令面板：Ctrl/⌘+K 全局呼出（面板本体在懒加载 js/palette.js，首次呼出才拉取） */
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault(); e.stopImmediatePropagation()
+        Lazy.need('palette').then(m => { if (m && typeof m.open === 'function') m.open() })
+      }
+    })
+    /* 触摸手势：下钻后右滑返回统计；月范围左右滑切期（明细/日历/统计通用） */
+    let swipeX = 0, swipeY = 0, swipeT = 0, swipeOnControl = false
+    document.addEventListener('touchstart', e => {
+      if (!e.touches || !e.touches.length) return
+      swipeX = e.touches[0].clientX; swipeY = e.touches[0].clientY; swipeT = Date.now()
+      const t = e.target
+      swipeOnControl = !!(t && t.closest && t.closest('button, input, select, textarea, a, .chips, .keypad'))
+    }, { passive: true })
+    document.addEventListener('touchend', e => {
+      if (!e.changedTouches || !e.changedTouches.length) return
+      const sheet = $('#sheet')
+      if (sheet && sheet.classList.contains('on')) return
+      const dx = e.changedTouches[0].clientX - swipeX
+      const dy = e.changedTouches[0].clientY - swipeY
+      if (Date.now() - swipeT > 600 || Math.abs(dx) < 90 || Math.abs(dy) >= 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return
+      if (state.drillFrom === 'stats' && state.tab === 'home' && dx > 0) { drillBackToStats(); return }
+      if (swipeOnControl) return
+      /* 月范围左右滑切期：右滑上一期、左滑下一期（与顶部 ‹ › 按钮一致） */
+      if (state.scope === 'month' && (state.tab === 'home' || state.tab === 'stats')) {
+        if (typeof UI.haptic === 'function') UI.haptic('tap')
+        shiftPeriod(dx > 0 ? -1 : 1)
+      }
+    }, { passive: true })
   }
 
   /* ---------- 添加到主屏幕（PWA 安装） ---------- */
@@ -1341,7 +1388,7 @@ window.App = (function () {
 
   return {
     version: VERSION,
-    state, refresh, renderTab, renderOverview, setTab, enterApp, enterGuest, backToAuth, bindContentEvents,
+    state, refresh, renderTab, renderOverview, setTab, shiftPeriod, drillBackToStats, enterApp, enterGuest, backToAuth, bindContentEvents,
     themeMode, setThemeMode, applyTheme, uiSettings, setUiSettings, applyUi,
     lockConfig, enableLock, disableLock, verifyPin, requireUnlock,
     isStandalone, promptInstall, showUpdateBar, notifyShareInfo,

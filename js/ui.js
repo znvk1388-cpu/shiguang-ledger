@@ -55,16 +55,51 @@ window.UI = (function () {
   const toastQueue = []
   let toastBusy = false
   function toast(msg, opts) {
-    toastQueue.push({ msg: msg, icon: opts && opts.icon ? String(opts.icon) : '' })
+    /* opts.action = { label, fn }：在 toast 里放一个可点按钮（如「撤销」），
+       停留时间延长到 5 秒，点按钮立即执行并收起。 */
+    const action = opts && opts.action && typeof opts.action.fn === 'function' && opts.action.label ?
+      { label: String(opts.action.label), fn: opts.action.fn } : null
+    toastQueue.push({ msg: msg, icon: opts && opts.icon ? String(opts.icon) : '', action: action })
     if (toastQueue.length > 4) toastQueue.shift()   /* 洪峰时丢最旧的，别越积越多 */
     if (!toastBusy) nextToast()
   }
+  let toastTimer = null
   function nextToast() {
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
     const el = $('#toast')
     const item = toastQueue.shift()
     if (!item || !el) { toastBusy = false; return }
     toastBusy = true
-    if (item.icon) {
+    let hold = 2200
+    if (item.action) {
+      el.classList.add('has-act')
+      el.innerHTML = ''
+      if (item.icon) {
+        const span = document.createElement('span')
+        span.className = 'toast-ic'
+        span.innerHTML = item.icon        /* 图标是本模块 ic() 生成的固定 SVG，非用户数据 */
+        el.appendChild(span)
+      }
+      const txt = document.createElement('span')
+      txt.textContent = item.msg
+      el.appendChild(txt)
+      const act = document.createElement('button')
+      act.type = 'button'
+      act.className = 'toast-act'
+      act.textContent = item.action.label
+      act.addEventListener('click', () => {
+        if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
+        el.classList.remove('on', 'has-act')
+        try {
+          const r = item.action.fn()
+          if (r && typeof r.catch === 'function') r.catch(() => { /* 撤销失败不阻塞界面 */ })
+        } catch (e) { /* 同上 */ }
+        setTimeout(nextToast, 180)
+      })
+      el.appendChild(act)
+      hold = 5000
+    } else if (item.icon) {
+      el.classList.remove('has-act')
       el.innerHTML = ''
       const span = document.createElement('span')
       span.className = 'toast-ic'
@@ -74,13 +109,15 @@ window.UI = (function () {
       el.appendChild(span)
       el.appendChild(txt)
     } else {
+      el.classList.remove('has-act')
       el.textContent = item.msg
     }
     el.classList.add('on')
-    setTimeout(() => {
-      el.classList.remove('on')
+    toastTimer = setTimeout(() => {
+      toastTimer = null
+      el.classList.remove('on', 'has-act')
       setTimeout(nextToast, 180)
-    }, 2200)
+    }, hold)
   }
 
   /* 动效只负责反馈：不延后操作，不保留覆盖样式，重复触发和系统偏好变化均可取消。 */
@@ -998,6 +1035,18 @@ window.UI = (function () {
     await reimbPending()
     if (!current()) return
     const filterBar = renderFilterBar(st, toggle)
+    /* 统计页下钻过来的面包屑：看得进去，也能一眼返回（Esc / 右滑同效） */
+    const crumbEl = (st.drillFrom === 'stats' && st.filters.categoryId)
+      ? '<div class="card crumb-bar">' +
+        '<button type="button" class="btn sm line" id="crumbBack">‹ 返回统计</button>' +
+        '<span class="small muted">全部 › <b>' + esc(S.categoryName(st.filters.categoryId) || '该分类') + '</b></span></div>'
+      : ''
+    const bindCrumbBack = () => {
+      const cb = $('#crumbBack')
+      if (cb) cb.addEventListener('click', () => {
+        if (window.App && typeof window.App.drillBackToStats === 'function') window.App.drillBackToStats()
+      })
+    }
     const active = Object.keys(query).some(key => !['from', 'to', 'limit', 'offset'].includes(key))
     const resultCount = active
       ? '<div class="search-head" role="status">' + esc(periodTitle(st)) + ' · 找到 <b>' + res.total + '</b> 笔' +
@@ -1018,11 +1067,12 @@ window.UI = (function () {
       st.total = res.total
       commitHome(content, firstRun
         ? banner + '<div class="home-empty">' + emptyHtml + '</div>'
-        : banner + bCard + filterBar + resultCount + emptyHtml, context)
+        : banner + bCard + filterBar + resultCount + crumbEl + emptyHtml, context)
       bindReminderEvents(st)
       bindHomeTools()
       bindBudgetCard()
       bindEmptyState(st)
+      bindCrumbBack()
       return
     }
 
@@ -1051,7 +1101,7 @@ window.UI = (function () {
       ].filter(Boolean).join(' · ')).filter(Boolean).join(' · ')
     }
     const summary = active ? subtotals(res.rows) : ''
-    let html = banner + bCard + filterBar + resultCount +
+    let html = banner + bCard + filterBar + resultCount + crumbEl +
       (summary ? '<div class="search-head">' + (res.total > res.rows.length ? '已显示记录小计' : '筛选小计') + ' · ' + summary + '</div>' : '')
     html += groups.map(g => {
       const daySummary = subtotals(g.items)
@@ -1071,6 +1121,7 @@ window.UI = (function () {
     bindReminderEvents(st)
     bindHomeTools()
     bindBudgetCard()
+    bindCrumbBack()
   }
 
   function bindReminderEvents(st) {
@@ -1556,7 +1607,13 @@ window.UI = (function () {
       if (failed.length) { job.sel = new Set(failed.map(String)); repaintBatch() }
       else endBatch()
     }
-    toast(failed.length ? label + '完成 ' + ok + ' 笔，失败 ' + failed.length + ' 笔：' + reason : '已' + label + ' ' + ok + ' 笔')
+    /* 批量删除也走 5 秒撤销窗口：恢复全部本批已删除的账目（软删除，直接清标记） */
+    const undoIds = remove && !failed.length ? ids : null
+    toast(failed.length ? label + '完成 ' + ok + ' 笔，失败 ' + failed.length + ' 笔：' + reason : '已' + label + ' ' + ok + ' 笔',
+      undoIds ? { action: { label: '撤销', fn: async () => {
+        for (const id of undoIds) { try { await S.restoreTransaction(id) } catch (e) { /* 单条失败继续 */ } }
+        window.App.refresh()
+      } } } : undefined)
     window.App.refresh()
   }
   async function batchUpdate(patch, label) { return runBatch(patch, label, false) }
@@ -2710,6 +2767,7 @@ window.UI = (function () {
         it('tplBtn', '' + ic('star') + '', '记账模板', '常用的一笔快速套用'),
         it('recManage', '' + ic('repeat') + '', '周期记账', '房租 / 话费等到期自动补记'),
         it('undoAutoBtn', '' + ic('undo') + '', '撤销自动补记', autoN ? '现有 <b class="num">' + autoN + '</b> 笔周期补记 · 可一键清掉' : '暂无周期补记的账目'),
+        it('bigAmtBtn', '' + ic('alert') + '', '大额轻确认', bigCheckOn() ? '开启中 · 明显超过平日水平时提醒' : '已关闭', 'bigAmtSub'),
         it('catManage', '' + ic('tag') + '', '分类管理', '增删改 · 图标与颜色'),
         it('tagBtn', '' + ic('tag') + '', '标签管理', '重命名 · 合并 · 删除 · 标签报表'),
         it('trashBtn', '' + ic('trash') + '', '回收站', '误删可恢复'),
@@ -2798,6 +2856,14 @@ window.UI = (function () {
     $('#recManage').addEventListener('click', openRecurringManager)
     const uab = $('#undoAutoBtn')
     if (uab) uab.addEventListener('click', undoAutoTxns)
+    const bab = $('#bigAmtBtn')
+    if (bab) bab.addEventListener('click', () => {
+      const on = bigCheckOn()
+      try { localStorage.setItem('ledger10_amount_check', on ? 'off' : 'on') } catch (e) { /* 忽略 */ }
+      const sub = $('#bigAmtSub')
+      if (sub) sub.textContent = on ? '已关闭 · 不再检查大额' : '开启中 · 明显超过平日水平时提醒'
+      toast(on ? '大额轻确认已关闭' : '大额轻确认已开启')
+    })
     $('#catManage').addEventListener('click', openCategoryManager)
     $('#accManage').addEventListener('click', openAccountManager)
     const shb = $('#shareBtn')
@@ -3586,6 +3652,8 @@ window.UI = (function () {
         const roots = sortByUse(S.rootCategories(draft.type))
         if (roots.length) { draft.categoryId = roots[0].id; draft.catFromMemory = true }
       }
+      /* 智能默认值：近 60 天同一时段最高频的支出分类（样本 ≥ 3）异步细化预填 */
+      if (draft.type === 'expense') refineSmartDefault(null)
     }
     /* 子分类行只在「明确选过子分类」时展开：编辑已有账目、AI 记账预填、从分类点进来。
        「记住上次分类」不展开 —— 那只是默认值，展开会让弹层变高、把保存按钮挤出屏幕。 */
@@ -3637,6 +3705,10 @@ window.UI = (function () {
       if (preset.suggestedCatId) draft.suggestedCatId = preset.suggestedCatId
     }
 
+    /* 大额轻确认预热：后台取该分类近期金额分布，保存路径保持同步 */
+    editorP90Seq++; editorP90 = null; editorP90Cat = null
+    if (!editing && draft.type === 'expense') prefetchBigAmount(draft.categoryId)
+
     renderEditor(editing ? txn.id : null)
     editorBaseline = editorSnapshot()
 
@@ -3644,8 +3716,25 @@ window.UI = (function () {
     const onKey = e => {
       if (!sheetOpen || !$('#edSave')) { document.removeEventListener('keydown', onKey); return }
       if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEditor(editing ? txn.id : null) }
-      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeSheet() }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEditor(editing ? txn.id : null); return }
+      const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : ''
+      const inField = tag === 'input' || tag === 'textarea' || tag === 'select'
+      /* 桌面端：焦点不在控件上时，Enter 直接提交（按钮焦点上原生 Enter 已有效，不重复） */
+      if (e.key === 'Enter' && !inField && tag !== 'button' && tag !== 'a') { e.preventDefault(); saveEditor(editing ? txn.id : null); return }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeSheet(); return }
+      if (inField) return
+      /* 桌面端物理键盘直输金额：数字键盘展开时，数字/运算符/退格等效按键。
+         焦点在输入框里时不拦（原生输入已生效，拦了会双写）。 */
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const kw = $('#keypadWrap')
+      if (kw && !kw.classList.contains('hidden')) {
+        const KEY2K = { '-': '−', '*': '×', '/': '÷', 'x': '×', 'Backspace': '⌫', 'Delete': '清空' }
+        const k = KEY2K[e.key] || (/^[0-9.]$/.test(e.key) || e.key === '+' ? e.key : '')
+        if (k) {
+          const btn = Array.prototype.find.call(document.querySelectorAll('#keypad [data-k]'), b => b.getAttribute('data-k') === k)
+          if (btn) { e.preventDefault(); btn.click() }
+        }
+      }
     }
     if (editorKeyHandler) document.removeEventListener('keydown', editorKeyHandler)
     editorKeyHandler = onKey
@@ -3704,6 +3793,7 @@ window.UI = (function () {
         draft.categoryId = Number(b.getAttribute('data-cid'))
         draft.catFromMemory = false
         draft.subOpen = true
+        if (!editingId && draft.type === 'expense') prefetchBigAmount(draft.categoryId)
         renderEditor(editingId)
       })
     })
@@ -4283,7 +4373,11 @@ window.UI = (function () {
         await S.deleteTransaction(editingId)
         closeSheet(true)
         haptic('warn')
-        toast('已移入回收站')
+        /* 软删除可恢复：给 5 秒撤销窗口，误删不用去翻回收站 */
+        toast('已移入回收站', { action: { label: '撤销', fn: async () => {
+          await S.restoreTransaction(editingId)
+          window.App.refresh()
+        } } })
         window.App.refresh()
       })
     }
@@ -4301,6 +4395,75 @@ window.UI = (function () {
     el.classList.add('invalid')
     try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: motionPreference && motionPreference.matches ? 'auto' : 'smooth' }) } catch (e) { /* 忽略 */ }
     setTimeout(() => { try { el.classList.remove('invalid') } catch (e) { /* 忽略 */ } }, 2400)
+  }
+
+  /* 大额轻确认（可关，我的页「大额轻确认」开关）：新记支出超过该分类近 90 天
+     金额的 P90 且样本 ≥ 5 笔时，保存前先问一句。编辑/复制/转账不拦。
+     P90 在打开编辑器 / 切分类时后台预热（prefetchBigAmount），保存路径保持同步，
+     不给「保存中」防双击引入额外微任务窗口；预热未就绪时本轮先不拦。 */
+  function bigCheckOn() {
+    try { return localStorage.getItem('ledger10_amount_check') !== 'off' } catch (e) { return true }
+  }
+  let editorP90Seq = 0, editorP90 = null, editorP90Cat = null, editorP90Pending = false
+  function prefetchBigAmount(catId) {
+    if (catId == null || !bigCheckOn()) return
+    if (typeof S.listTransactions !== 'function') return
+    /* 同分类且已有结果/请求在途时不重复取：点已选中的分类不会清掉预热结果 */
+    if (editorP90Cat === catId && (editorP90 !== null || editorP90Pending)) return
+    const seq = ++editorP90Seq
+    editorP90Cat = catId
+    editorP90 = null
+    editorP90Pending = true
+    S.listTransactions({ categoryId: catId, type: 'expense', limit: 500 }).then(res => {
+      if (seq !== editorP90Seq) return
+      const since = Date.now() - 90 * 86400000
+      const vals = ((res && res.rows) || [])
+        .filter(t => t.occurred_at && Date.parse(t.occurred_at) >= since)
+        .map(t => F.toCents(t.amount)).filter(v => v > 0)
+        .sort((a, b) => a - b)
+      editorP90 = vals.length >= 5 ? vals[Math.min(vals.length - 1, Math.ceil(vals.length * 0.9) - 1)] : null
+    }).catch(() => { if (seq === editorP90Seq) editorP90 = null }).then(() => { if (seq === editorP90Seq) editorP90Pending = false })
+  }
+  function bigAmountGate(amountYuan, catId) {
+    if (!bigCheckOn() || !catId) return true
+    if (editorP90Cat !== catId || editorP90 == null) return true   /* 预热未就绪（如刚换分类）就先不拦 */
+    if (!(F.toCents(amountYuan) > editorP90)) return true
+    const name = S.categoryName(catId) || '该分类'
+    return confirmSheet({ title: '金额比平时大', okText: '确认无误',
+      body: '这笔 ¥' + F.yuan(F.toCents(amountYuan)) + ' 比你近期「' + name + '」的大多数支出都大（九成不超过 ¥' + F.yuan(editorP90) + '），确认没记错？' })
+  }
+
+  /* 时段分桶：早餐 / 午餐 / 下午 / 晚餐 / 夜宵 */
+  function timeBucket(hours) {
+    return hours >= 5 && hours < 11 ? 0 : hours >= 11 && hours < 15 ? 1 : hours >= 15 && hours < 18 ? 2 : hours >= 18 && hours < 22 ? 3 : 4
+  }
+  /* 智能默认值：近 60 天同一时段最常记的支出分类作为预填，样本 ≥ 3 才生效。
+     结果异步到达：面板还开着、用户尚未手动选分类、尚未输入金额时才原地套用（不打扰输入中的字段）。 */
+  function refineSmartDefault(editingId) {
+    if (typeof S.listTransactions !== 'function') return
+    const from = F.iso(new Date(Date.now() - 60 * 86400000))
+    const myBucket = timeBucket(new Date().getHours())
+    S.listTransactions({ from: from, type: 'expense', limit: 500 }).then(res => {
+      if (!sheetOpen || !$('#edSave')) return
+      if (!draft.catFromMemory) return                     /* 用户 / AI / 规则已定分类，不打扰 */
+      const amtEl = $('#amtInput')
+      if (amtEl && amtEl.value) return                     /* 已在输入金额，不打扰 */
+      const ae = document.activeElement
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ae.id !== 'amtInput') return
+      const counts = new Map()
+      ;((res && res.rows) || []).forEach(t => {
+        if (t.category_id == null || !t.occurred_at) return
+        const d = new Date(t.occurred_at)
+        if (isNaN(d.getTime()) || timeBucket(d.getHours()) !== myBucket) return
+        counts.set(t.category_id, (counts.get(t.category_id) || 0) + 1)
+      })
+      let best = null, bestN = 0
+      counts.forEach((n, id) => { if (n > bestN) { bestN = n; best = id } })
+      if (!best || bestN < 3 || best === draft.categoryId) return
+      draft.categoryId = best
+      draft.catFromMemory = true
+      syncEditorSelection(editingId)
+    }).catch(() => { /* 读失败保持原预填 */ })
   }
 
   let editorSaving = false
@@ -4369,6 +4532,14 @@ window.UI = (function () {
       if (toAccount && String(account.currency || 'CNY').toUpperCase() !== String(toAccount.currency || 'CNY').toUpperCase()) {
         edFail('跨币种转账不能沿用同一个识别金额，请退出后手动核对两边金额', 'toAccChips'); return
       }
+    }
+
+    /* 大额轻确认：新记支出明显超过该分类近期常见水平时，先问一句再落账。
+       无需确认时同步返回 true，不推迟「保存中」置位（双击防护不变）。 */
+    if (!editingId && !duplicate && draft.type === 'expense') {
+      const okBig = bigAmountGate(amount, draft.categoryId)
+      if (okBig && typeof okBig.then === 'function') { if (!(await okBig)) return }
+      else if (!okBig) return
     }
 
     const payload = {
