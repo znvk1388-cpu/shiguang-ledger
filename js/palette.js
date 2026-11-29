@@ -13,9 +13,6 @@
   function esc(s) {
     return window.Fmt && window.Fmt.escapeHtml ? window.Fmt.escapeHtml(s) : String(s == null ? '' : s)
   }
-  let items = []
-  let sel = 0
-  let recent = []
   const RECENT_KEY = 'ledger10_palette_recent'
 
   /* 评分：3 前缀命中 / 2 包含 / 1 子序列 / 0 不匹配；空查询视为普通匹配 */
@@ -31,83 +28,100 @@
     return p === q.length ? 1 : 0
   }
 
-  function filterCategory(id) {
+  function filterCategory(id, kind) {
     const App = window.App, U = window.UI, S = window.DB
     if (!App || !App.state || !S) return
     Object.assign(App.state.filters, { accountId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false })
     App.state.filters.categoryId = id
-    App.state.filters.type = 'expense'
+    App.state.filters.type = kind
     App.state.calDay = null
     App.state.homeView = 'list'
     App.setTab('home')
     if (U && U.toast) U.toast('已按「' + (S.categoryName(id) || '该分类') + '」筛选明细')
   }
 
-  /* 重复上一笔（灵感：ExpenseOwl 的快记哲学）：按最近一笔带出金额/分类/账户/备注 */
-  function repeatLast() {
+  function source() {
+    const S = window.DB
+    return JSON.stringify([S.mode, S.state?.sourceId, S.state?.uid, S.activeBookId?.()])
+  }
+
+  function ready() {
+    return !document.getElementById('mainView')?.classList.contains('hidden')
+  }
+
+  /* 重复上一笔只带用户字段，读取期间关闭面板或切换账本即取消。 */
+  async function repeatLast(active = ready, close = () => {}) {
     const S = window.DB, U = window.UI
-    if (!S || typeof S.listTransactions !== 'function' || !U) return Promise.resolve()
-    return S.listTransactions({ limit: 1 }).then(r => {
-      const t = r && r.rows && r.rows[0]
-      if (!t) {
-        if (U.toast) U.toast('还没有可重复的账目')
-        return
-      }
-      return U.openEditor(null, t.txn_type, {
-        amount: t.amount, categoryId: t.category_id, accountId: t.account_id,
-        toAccountId: t.to_account_id, note: t.note, tags: t.tags,
-      })
+    if (!S || typeof S.listTransactions !== 'function' || !U || !active()) return
+    const context = source()
+    const result = await S.listTransactions({ limit: 1 })
+    if (!active() || source() !== context) return
+    const t = result?.rows?.[0]
+    if (!t) { U.toast?.('还没有可重复的账目'); return }
+    const tags = Array.isArray(t.tags) ? t.tags.filter(tag => tag !== 'auto' && !/^_(ord|op):/.test(tag)) : []
+    close()
+    return U.openEditor(null, t.txn_type, {
+      amount: t.amount, categoryId: t.category_id, accountId: t.account_id,
+      toAccountId: t.to_account_id, note: t.note, tags,
     })
   }
 
   function txnLabel(t) {
     const S = window.DB, F = window.Fmt
-    const name = t.note || (S && S.categoryName ? S.categoryName(t.category_id) : '') || '账目'
-    const amt = F && F.toCents && F.yuan ? '¥' + F.yuan(F.toCents(t.amount)) : '¥' + t.amount
-    return name + ' · ' + amt
+    const name = t.note || S.categoryName(t.category_id) || '账目'
+    if (F?.privacy?.()) return name + ' · ****'
+    const account = S.allAccounts?.().find(a => String(a.id) === String(t.account_id))
+    const currency = F?.currencySym?.(account?.currency || 'CNY') || '¥'
+    const amount = F?.toCents && F?.yuan ? F.yuan(F.toCents(t.amount)) : t.amount
+    return name + ' · ' + currency + amount
   }
 
   /* ---------- 最近使用（本机 localStorage，稳定 id） ---------- */
   function loadRecentIds() {
     try {
-      const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
-      return Array.isArray(v) ? v.filter(x => x && x.id).slice(0, 8) : []
+      const raw = localStorage.getItem(RECENT_KEY)
+      const rows = JSON.parse(raw || '[]')
+      if (!Array.isArray(rows)) return []
+      const ids = rows.filter(x => typeof x?.id === 'string')
+        .filter(x => x.scope || !/^(cat|txn):/.test(x.id))
+        .slice(0, 8).map(({ id, scope }) => ({ id, scope }))
+      // 清理旧版缓存的备注、金额和重复前缀。
+      const clean = JSON.stringify(ids)
+      if (raw && raw !== clean) localStorage.setItem(RECENT_KEY, clean)
+      return ids
     } catch (e) { return [] }
   }
-  function remember(item) {
-    if (!item || !item.id) return
+  function remember(id, context) {
     try {
-      const ids = loadRecentIds().filter(x => x.id !== item.id)
-      ids.unshift({ id: item.id, label: item.label, sub: item.sub || '' })
+      const scope = /^(cat|txn):/.test(id) ? context : undefined
+      const ids = loadRecentIds().filter(x => x.id !== id || x.scope !== scope)
+      ids.unshift({ id, scope })
       localStorage.setItem(RECENT_KEY, JSON.stringify(ids.slice(0, 8)))
     } catch (e) { /* 私隐/容量问题忽略 */ }
   }
 
-  function buildItems(q) {
+  function buildItems(q, recent, context, repeat, openModule, activeCallback) {
     const U = window.UI, App = window.App, S = window.DB
     if (!U || !S || !App) return []
     const list = []
-    const idMap = {}
-    const run = fn => () => {
-      U.closeSheet()
-      try {
-        const r = fn()
-        if (r && typeof r.catch === 'function') r.catch(() => { /* 懒加载失败不打断面板 */ })
-      } catch (e) { if (U.toast) U.toast((e && e.message) || '操作未完成') }
+    const idMap = new Map()
+    const add = (id, label, sub, rank, fn, keepOpen = false) => {
+      const item = { id, label, sub, rank, fn, keepOpen }
+      if (rank) list.push(item)
+      idMap.set(id, item)
     }
-    const hit = (id, keys, label, sub, fn) => {
-      const rank = Math.max.apply(null, keys.split(' ').map(k => score(q, k)).concat([q ? 0 : 1]))
-      if (rank) list.push({ id: id, label: label, sub: sub, rank: rank, fn: run(fn) })
-      idMap[id] = fn
+    const hit = (id, keys, label, sub, fn, keepOpen) => {
+      const rank = Math.max(...keys.split(' ').map(k => score(q, k)))
+      add(id, label, sub, rank, fn, keepOpen)
     }
     /* 动作区 */
     hit('act:add', '记一笔 记账 新增 添加', '记一笔', '新建账目', () => U.openEditor(null))
-    hit('act:repeat', '重复 上一笔 同款 再来一笔 又记', '再记一笔同款', '按最近一笔带出金额与分类', () => repeatLast())
+    hit('act:repeat', '重复 上一笔 同款 再来一笔 又记', '再记一笔同款', '带出上一笔，核对后保存', repeat, true)
     hit('act:export', '导出 csv 备份 表格', '导出 CSV', '全部账目导出为表格', () => U.exportCsv())
     hit('act:ai', 'ai 智能 识别 拍照', 'AI 记一笔', '拍照或一句话，自动识别', () =>
-      window.Lazy.need('smart').then(m => m && m.openAiSheet()))
+      U.proOk() ? openModule('ai', 'openAiSheet') : U.openProSheet('ai'), true)
     hit('act:trash', '回收站 删除 恢复', '打开回收站', '恢复或彻底删除', () =>
-      window.Lazy.need('manage').then(m => m && m.openTrash && m.openTrash()))
+      openModule('manage', 'openTrash', activeCallback), true)
     hit('act:demo', '示例 演示 预览 试用', '查看记账示例', '虚构数据预览，不写账本', () => U.openDemoData())
     hit('tab:stats', '统计 报表 图表', '切换到「统计」', '页面', () => App.setTab('stats'))
     hit('tab:home', '明细 列表 流水', '切换到「明细」', '页面', () => App.setTab('home'))
@@ -116,79 +130,48 @@
     hit('act:prev', '上月 上个月 上一期', '切到上个月', '期间', () => App.shiftPeriod(-1))
     hit('act:next', '下月 下个月 下一期', '切到下个月', '期间', () => App.shiftPeriod(1))
     /* 分类：名称匹配即达 */
-    const roots = S.rootCategories ? S.rootCategories() || [] : []
-    const kids = S.childCategories ? S.childCategories() || [] : []
-    roots.concat(kids).forEach(c => {
-      const rank = q ? score(q, c.name) : 0
-      if (rank) list.push({ id: 'cat:' + c.id, label: '分类：' + c.name, sub: '筛选明细', rank: rank, fn: run(() => filterCategory(c.id)) })
-      idMap['cat:' + c.id] = () => filterCategory(c.id)
+    ;['expense', 'income'].forEach(kind => {
+      const roots = S.rootCategories?.(kind) || []
+      const categories = roots.flatMap(root => [root, ...(S.childCategories?.(root.id) || [])])
+      categories.forEach(c => {
+        const rank = q ? score(q, c.name) : 0
+        add('cat:' + c.id, '分类：' + c.name, '筛选明细', rank, () => filterCategory(c.id, kind))
+      })
     })
-    /* 最近账目（open 时已取回） */
     recent.forEach(t => {
       const day = String(t.occurred_at || '').slice(0, 10)
-      const hay = txnLabel(t) + ' ' + (S.categoryName(t.category_id) || '') + ' ' +
+      const label = txnLabel(t)
+      const hay = label + ' ' + (S.categoryName(t.category_id) || '') + ' ' +
         (S.accountName(t.account_id) || '') + ' ' + day
-      const rank = q ? score(q, hay) : 0
-      if (rank) list.push({ id: 'txn:' + t.id, label: txnLabel(t), sub: day, rank: rank, fn: run(() => U.openEditor(t.id)) })
-      idMap['txn:' + t.id] = () => U.openEditor(t.id)
+      add('txn:' + t.id, label, day, q ? score(q, hay) : 0, () => U.openEditor(t))
     })
-    /* 排序：命中的动作/结果按分数降序，同分保持加入顺序（动作区在前） */
     if (!q) {
-      /* 空查询：最近使用（本机记忆）排前，再前 6 个动作 + 最近 3 笔账目 */
+      const defaults = [...list.slice(0, 6), ...recent.slice(0, 3).map(t => idMap.get('txn:' + t.id))]
       const used = []
-      loadRecentIds().forEach(r => {
-        if (used.length >= 3) return
-        const fn = idMap[r.id]
-        if (fn) used.push({ id: r.id, label: '′ ' + r.label, sub: r.sub || '最近使用', rank: 1, fn: run(fn) })
-      })
-      const acts = list.slice(0, 6)
-      used.push.apply(used, acts)
-      recent.slice(0, 3).forEach(t => {
-        const day = String(t.occurred_at || '').slice(0, 10)
-        used.push({ id: 'txn:' + t.id, label: txnLabel(t), sub: day, rank: 1, fn: run(() => U.openEditor(t.id)) })
-      })
-      return used
+      const seen = new Set()
+      for (const { id, scope } of loadRecentIds()) {
+        const item = idMap.get(id)
+        if (used.length >= 3) break
+        if (!item || seen.has(id) || (scope && scope !== context)) continue
+        used.push({ ...item, used: true })
+        seen.add(id)
+      }
+      return used.concat(defaults.filter(item => !seen.has(item.id)))
     }
     list.sort((a, b) => b.rank - a.rank)
     return list.slice(0, 9)
   }
 
-  function repaint(q) {
-    items = buildItems(q)
-    if (sel >= items.length) sel = 0
-    const box = document.querySelector('#palList')
-    if (!box) return
-    box.innerHTML = items.length
-      ? items.map((it, i) =>
-          '<button type="button" role="option" aria-selected="' + (i === sel) + '" class="pal-item' + (i === sel ? ' on' : '') + '" data-pal="' + i + '">' +
-          '<span class="pal-label">' + esc(it.label) + '</span>' +
-          (it.sub ? '<span class="pal-sub">' + esc(it.sub) + '</span>' : '') + '</button>'
-        ).join('')
-      : '<div class="empty" style="padding:18px">没有匹配的结果</div>'
-    Array.prototype.forEach.call(box.querySelectorAll('[data-pal]'), b => {
-      b.addEventListener('click', () => pick(Number(b.getAttribute('data-pal'))))
-    })
-  }
-
-  function pick(i) {
-    const it = items[i]
-    if (!it) return
-    remember(it)
-    it.fn()
-  }
-
-  function loadRecent() {
-    const S = window.DB
-    if (!S || typeof S.listTransactions !== 'function') return Promise.resolve()
-    return S.listTransactions({ limit: 60 }).then(res => {
-      recent = (res && res.rows) || []
-    }).catch(() => { recent = [] })
-  }
-
   function open() {
     const U = window.UI
-    if (!U || typeof U.openSheet !== 'function') return
-    sel = 0
+    if (!U || !window.DB || !ready() || typeof U.openSheet !== 'function') return
+    const sheet = document.getElementById('sheet')
+    if (sheet?.getAttribute('aria-hidden') === 'false') {
+      sheet.querySelector('#palInput')?.focus({ preventScroll: true })
+      return
+    }
+    const context = source()
+    let recent = [], items = [], sel = 0, working = false
     U.openSheet(
       '<div class="sheet-head"><span class="sheet-title">命令面板</span>' +
       '<button id="palClose" class="btn sm line">关闭</button></div>' +
@@ -196,21 +179,68 @@
       'placeholder="搜账目、分类，或直接挑一个动作…" aria-label="搜索或选择命令"></div>' +
       '<div id="palList" class="pal-list" role="listbox" aria-label="命令与结果"></div>'
     )
-    const close = document.querySelector('#palClose')
-    if (close) close.addEventListener('click', () => U.closeSheet())
-    const input = document.querySelector('#palInput')
-    if (!input) return
-    input.addEventListener('input', () => { sel = 0; repaint(input.value.trim().toLowerCase()) })
+    const input = document.getElementById('palInput'), box = document.getElementById('palList')
+    if (!input || !box) return
+    const active = () => ready() && input.isConnected && !input.closest('[inert], [aria-hidden="true"]') &&
+      source() === context
+    const close = () => U.closeSheet()
+    const repeat = () => repeatLast(active, close)
+    const reportError = () => { if (active()) U.toast?.('操作未完成，请重试') }
+    async function openModule(name, method, ...args) {
+      const module = await window.Lazy.need(name)
+      if (!active()) return
+      if (typeof module?.[method] !== 'function') { reportError(); return }
+      return module[method](...args)
+    }
+
+    function pick(i) {
+      const item = items[i]
+      if (!active() || !item || working) return
+      remember(item.id, context)
+      if (!item.keepOpen) close()
+      try {
+        const result = item.fn()
+        if (item.keepOpen) {
+          working = true
+          Promise.resolve(result).catch(reportError).finally(() => { working = false })
+        } else if (result?.catch) {
+          result.catch(() => { if (ready() && source() === context) U.toast?.('操作未完成，请重试') })
+        }
+      } catch (e) {
+        if (ready() && source() === context) U.toast?.('操作未完成，请重试')
+      }
+    }
+
+    function repaint(keepSelection = false) {
+      if (!active()) return
+      const id = keepSelection ? items[sel]?.id : null
+      items = buildItems(input.value.trim().toLowerCase(), recent, context, repeat, openModule, active)
+      if (id) sel = Math.max(0, items.findIndex(it => it.id === id))
+      if (sel >= items.length) sel = 0
+      box.innerHTML = items.length
+        ? items.map((it, i) =>
+            '<button type="button" role="option" aria-selected="' + (i === sel) + '" class="pal-item' + (i === sel ? ' on' : '') + '" data-pal="' + i + '">' +
+            '<span class="pal-label">' + esc((it.used ? '′ ' : '') + it.label) + '</span>' +
+            (it.sub ? '<span class="pal-sub">' + esc(it.sub) + '</span>' : '') + '</button>'
+          ).join('')
+        : '<div class="empty" style="padding:18px">没有匹配的结果</div>'
+      box.querySelectorAll('[data-pal]').forEach(b => b.addEventListener('click', () => pick(Number(b.dataset.pal))))
+    }
+
+    document.getElementById('palClose')?.addEventListener('click', close)
+    input.addEventListener('input', () => { sel = 0; repaint() })
     input.addEventListener('keydown', e => {
       if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(items.length - 1, sel + 1); repaint(input.value.trim().toLowerCase()) }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); repaint(input.value.trim().toLowerCase()) }
+      if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.max(0, Math.min(items.length - 1, sel + 1)); repaint() }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); repaint() }
       else if (e.key === 'Enter') { e.preventDefault(); pick(sel) }
     })
-    repaint('')
-    loadRecent().then(() => {
-      if (input.isConnected) repaint(input.value.trim().toLowerCase())
-    })
+    repaint()
+    window.DB.listTransactions({ limit: 60 }).then(res => {
+      if (!active()) return
+      recent = res?.rows || []
+      repaint(true)
+    }).catch(() => {})
     try { input.focus({ preventScroll: true }) } catch (e) { input.focus() }
   }
 

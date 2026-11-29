@@ -212,8 +212,9 @@
     })
   }
 
-  async function openTrash() {
+  async function openTrash(isCurrent = () => true) {
     const { rows } = await S.listTransactions({ includeDeleted: 'deleted', limit: 100000 }).catch(() => ({ rows: [] }))
+    if (!isCurrent()) return
     let html = '<div class="sheet-head"><span class="sheet-title">回收站</span><button id="trashClose" class="btn sm line">关闭</button></div>'
     if (!rows.length) {
       html += '<div class="empty" style="padding:24px"><div class="big">' + ic('trash') + '</div><div>回收站是空的</div><div class="small" style="margin-top:6px">删除的账目会先到这里，可恢复或彻底删除</div></div>'
