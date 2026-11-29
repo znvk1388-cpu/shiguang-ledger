@@ -4872,7 +4872,7 @@ window.UI = (function () {
     goalLink, setGoalLink, goalAutoAll, setGoalAuto,
     openFxSettings, invalidateReimb,
     importCsvText, parseCsvText, commitRows, openImportPreview, budgetExecCard, openMonthBudget, openLockSettings,
-    openHelp, openInstallGuide, openAbout, openDemoData,
+    openHelp, openInstallGuide, openAbout, openDemoData, proOk, openProSheet,
     openPrivacy, openTerms, needConsent, markConsent, openFeedback,
     openSyncHub, replayOnboard, exportCsv, noSpendStats,
     haptic, hapticsOn, tabPop, countUp, openHapticSettings,

@@ -28,6 +28,7 @@ function setup({ rows } = {}) {
     openEditor: (...a) => opened.push(a),
     exportCsv: () => {},
     openDemoData: () => {},
+    proOk: () => true,
   }
   w.App = {
     state: { filters: { accountId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false, type: '' }, calDay: null, homeView: 'list' },
@@ -264,5 +265,55 @@ test('关闭命令面板后，迟到的懒加载面板不会覆盖新的记账�
     await h.turn()
     assert.equal(openedAI,0)
     assert.equal(h.$('#draftNote').value,'未保存的草稿')
+  } finally { h.dom.window.close() }
+})
+
+test('命令面板中的未激活用户看到 Pro 说明，已激活后直接等待最终 AI 模块', async () => {
+  const h = setup()
+  try {
+    const requests = [], prompts = []
+    let pro = false
+    h.w.UI.proOk = () => pro
+    h.w.UI.openProSheet = from => { prompts.push(from); h.w.UI.openSheet('Pro 说明') }
+    h.w.Lazy = { need: async name => { requests.push(name); return { openAiSheet: () => h.w.UI.openSheet('AI 面板') } } }
+    const pickAi = () => {
+      h.w.Palette.open()
+      const input = h.$('#palInput')
+      input.value = 'ai'
+      input.dispatchEvent(new h.w.Event('input'))
+      h.$('[data-pal="0"]').click()
+    }
+    pickAi()
+    assert.deepEqual(prompts,['ai'])
+    assert.deepEqual(requests,[])
+    pro = true
+    pickAi()
+    await h.turn()
+    assert.deepEqual(requests,['ai'])
+    assert.equal(h.$('#sheet').textContent,'AI 面板')
+  } finally { h.dom.window.close() }
+})
+
+test('命令面板调用真实回收站，回收站查询迟到后不接管后开的草稿', async () => {
+  const h = setup()
+  try {
+    let finishReads
+    h.w.DB.listTransactions = ({ includeDeleted }) => includeDeleted ? new Promise(resolve => { finishReads = resolve }) : Promise.resolve({ rows: [] })
+    h.w.UI.$ = h.$
+    h.w.UI.$$ = selector => Array.from(h.w.document.querySelectorAll(selector))
+    h.w.UI.ic = h.w.ic = () => ''
+    h.w.eval(fs.readFileSync(path.join(__dirname, '..', 'js/manage.js'), 'utf8'))
+    h.w.Lazy = { need: async () => h.w.Manage }
+    h.w.Palette.open()
+    const input = h.$('#palInput')
+    input.value = '回收站'
+    input.dispatchEvent(new h.w.Event('input'))
+    h.$('[data-pal="0"]').click()
+    await h.turn()
+    h.w.UI.closeSheet()
+    h.w.UI.openSheet('<input id="draftNote" value="未保存的草稿">')
+    finishReads({ rows: [] })
+    await h.turn()
+    assert.equal(h.$('#draftNote')?.value,'未保存的草稿')
   } finally { h.dom.window.close() }
 })

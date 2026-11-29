@@ -100,7 +100,7 @@
     } catch (e) { /* 私隐/容量问题忽略 */ }
   }
 
-  function buildItems(q, recent, context, repeat, openModule) {
+  function buildItems(q, recent, context, repeat, openModule, activeCallback) {
     const U = window.UI, App = window.App, S = window.DB
     if (!U || !S || !App) return []
     const list = []
@@ -119,9 +119,9 @@
     hit('act:repeat', '重复 上一笔 同款 再来一笔 又记', '再记一笔同款', '带出上一笔，核对后保存', repeat, true)
     hit('act:export', '导出 csv 备份 表格', '导出 CSV', '全部账目导出为表格', () => U.exportCsv())
     hit('act:ai', 'ai 智能 识别 拍照', 'AI 记一笔', '拍照或一句话，自动识别', () =>
-      openModule('smart', 'openAiSheet'), true)
+      U.proOk() ? openModule('ai', 'openAiSheet') : U.openProSheet('ai'), true)
     hit('act:trash', '回收站 删除 恢复', '打开回收站', '恢复或彻底删除', () =>
-      openModule('manage', 'openTrash'), true)
+      openModule('manage', 'openTrash', activeCallback), true)
     hit('act:demo', '示例 演示 预览 试用', '查看记账示例', '虚构数据预览，不写账本', () => U.openDemoData())
     hit('tab:stats', '统计 报表 图表', '切换到「统计」', '页面', () => App.setTab('stats'))
     hit('tab:home', '明细 列表 流水', '切换到「明细」', '页面', () => App.setTab('home'))
@@ -186,12 +186,11 @@
     const close = () => U.closeSheet()
     const repeat = () => repeatLast(active, close)
     const reportError = () => { if (active()) U.toast?.('操作未完成，请重试') }
-    async function openModule(name, method) {
+    async function openModule(name, method, ...args) {
       const module = await window.Lazy.need(name)
       if (!active()) return
       if (typeof module?.[method] !== 'function') { reportError(); return }
-      close()
-      return module[method]()
+      return module[method](...args)
     }
 
     function pick(i) {
@@ -215,7 +214,7 @@
     function repaint(keepSelection = false) {
       if (!active()) return
       const id = keepSelection ? items[sel]?.id : null
-      items = buildItems(input.value.trim().toLowerCase(), recent, context, repeat, openModule)
+      items = buildItems(input.value.trim().toLowerCase(), recent, context, repeat, openModule, active)
       if (id) sel = Math.max(0, items.findIndex(it => it.id === id))
       if (sel >= items.length) sel = 0
       box.innerHTML = items.length
