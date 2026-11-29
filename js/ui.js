@@ -613,6 +613,36 @@ window.UI = (function () {
     const balance = income - expense
     const count = rows.reduce((s, m) => s + Number(m.txn_count || 0), 0)
 
+    /* 月环比（灵感：Cashew / ezBookkeeping 的月对比）：月范围下在支出旁显示「较上月同期 ±%」。
+       口径：当月取「上月 1 日 ~ 同一日」，历史月取完整月对完整月；上月同期无支出则不显示。
+       内联小字，不给首屏 520px 硬线加高度；颜色跟随涨跌配色（data-palette 的 CSS 变量）。 */
+    let deltaHtml = ''
+    if (st.scope === 'month') {
+      try {
+        const nowDate = new Date()
+        const isCurMonth = nowDate.getFullYear() === st.year && (nowDate.getMonth() + 1) === st.month
+        const sameDay = isCurMonth ? nowDate.getDate() : new Date(st.year, st.month, 0).getDate()
+        const prevRef = new Date(st.year, st.month - 2, 1)
+        const pFrom = F.iso(new Date(prevRef.getFullYear(), prevRef.getMonth(), 1))
+        const daysInPrev = new Date(prevRef.getFullYear(), prevRef.getMonth() + 1, 0).getDate()
+        const pTo = F.iso(new Date(prevRef.getFullYear(), prevRef.getMonth(), Math.min(sameDay + 1, daysInPrev + 1)))
+        const accs = S.allAccounts ? S.allAccounts() : []
+        const pr = await S.listTransactions({ from: pFrom, to: pTo, limit: 100000 })
+        let prevExpense = 0
+        ;((pr && pr.rows) || []).forEach(t => {
+          if (t.txn_type !== 'expense') return
+          const acc = accs.find(a => String(a.id) === String(t.account_id))
+          prevExpense += F.toBase ? F.toBase(F.toCents(t.amount), (acc && acc.currency) || 'CNY') : F.toCents(t.amount)
+        })
+        if (prevExpense > 0) {
+          const pct = Math.round((expense - prevExpense) / prevExpense * 100)
+          const up = expense >= prevExpense
+          deltaHtml = '<span class="ov-delta" title="较上月同期" style="font-size:12px;font-weight:600;color:var(--' + (up ? 'expense' : 'income') + ')">' +
+            (up ? '↑' : '↓') + Math.abs(pct) + '%</span>'
+        }
+      } catch (e) { /* 环比读失败就静默跳过 */ }
+    }
+
     /* 摘要条只有一行 56px，百万级金额会把收支数字压成「¥13,9…」。
        超过 11 个字符就改用「122万」这类缩写；完整数字点进统计页看。 */
     const shortMoney = c => {
@@ -621,7 +651,7 @@ window.UI = (function () {
     }
     const stripCells =
       '<div class="grid">' +
-      '<div class="cell"><div class="k">支出</div><div class="v num">' + shortMoney(expense) + '</div></div>' +
+      '<div class="cell"><div class="k">支出</div><div class="v num">' + shortMoney(expense) + deltaHtml + '</div></div>' +
       '<div class="cell"><div class="k">收入</div><div class="v num">' + shortMoney(income) + '</div></div>' +
       '<div class="cell"><div class="k">笔数</div><div class="v">' + count + '</div></div>' +
       '</div>'

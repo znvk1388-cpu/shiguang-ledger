@@ -60,6 +60,8 @@ window.Insight = (function () {
       '<span class="small muted report-title">所有小票图片墙</span></span><span class="muted">›</span></button>' +
       '<button type="button" class="list-item report-entry" id="rpTag"><span class="ico">' + ic('tag') + '</span><span class="grow"><span class="report-title">标签管理</span>' +
       '<span class="small muted report-title">重命名 · 合并 · 删除 · 报表</span></span><span class="muted">›</span></button>' +
+      '<button type="button" class="list-item report-entry" id="rpW"><span class="ico">' + ic('calendar') + '</span><span class="grow"><span class="report-title">周内节奏</span>' +
+      '<span class="small muted report-title">近 12 周各星期平均支出 · 找到你的高频消费日</span></span><span class="muted">›</span></button>' +
       '</div>' +
       '<button class="btn block" id="rpPoster">' + ic('palette') + ' 生成本月账单海报</button>' +
       '<button class="btn line block" id="rpYearImg" style="margin-top:8px">' + ic('upload') + ' 导出年度报告图片</button>' +
@@ -79,6 +81,7 @@ window.Insight = (function () {
     document.getElementById('rpA').addEventListener('click', () => openStatementPicker())
     document.getElementById('rpG').addEventListener('click', () => openGallerySheet())
     document.getElementById('rpTag').addEventListener('click', () => openTagManager())
+    document.getElementById('rpW').addEventListener('click', () => openWeekRhythm())
     document.getElementById('rpPoster').addEventListener('click', () => makePoster(y, m))
     document.getElementById('rpYearImg').addEventListener('click', () => exportYearImage(y))
     document.getElementById('rpCsv').addEventListener('click', () => exportFilteredCsv(st))
@@ -723,6 +726,56 @@ window.Insight = (function () {
         : '<div class="empty" style="padding:24px">暂无带标签的支出</div>')
     )
     document.getElementById('trClose').addEventListener('click', U().closeSheet)
+  }
+
+  /* ---------- 周内消费节奏（灵感：Cashew insights by weekday） ---------- */
+  /* 近 12 周（84 天）各星期的平均支出：纯函数便于测试，openWeekRhythm 负责取数与呈现。 */
+  function weekdayRhythm(rows, today) {
+    const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1)
+    const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 84)
+    const sums = [0, 0, 0, 0, 0, 0, 0], dayCnt = [0, 0, 0, 0, 0, 0, 0]
+    for (let i = 0; i < 84; i++) {
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i)
+      dayCnt[d.getDay()]++
+    }
+    const read = baseAmountReader()
+    ;(rows || []).forEach(t => {
+      if (!t || t.txn_type !== 'expense' || !t.occurred_at) return
+      const d = new Date(t.occurred_at)
+      if (isNaN(d.getTime()) || d < start || d >= end) return
+      sums[d.getDay()] += read(t)
+    })
+    const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+    const order = [1, 2, 3, 4, 5, 6, 0]
+    const items = []
+    for (let w = 0; w < 7; w++) {
+      if (!dayCnt[w]) continue
+      items.push({ name: names[w], weekday: w, value: Math.round(sums[w] / dayCnt[w]) })
+    }
+    items.sort((a, b) => order.indexOf(a.weekday) - order.indexOf(b.weekday))
+    return { items: items }
+  }
+  async function openWeekRhythm() {
+    const today = new Date()
+    const from = F.iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 83))
+    const to = F.iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1))
+    let rows = []
+    try { rows = (await S.listTransactions({ from: from, to: to, type: 'expense', limit: 100000 })).rows || [] } catch (e) { U().toast('读取失败，请重试'); return }
+    if (!rows.length) { U().toast('近 12 周还没有支出记录'); return }
+    const r = weekdayRhythm(rows, today)
+    const C = await charts()
+    const max = r.items.reduce((m, x) => Math.max(m, x.value), 0)
+    const top = max > 0 ? r.items.find(x => x.value === max) : null
+    const tip = top ? '「' + F.escapeHtml(top.name) + '」平均支出最高 · ¥' + F.yuan(top.value) + '/天' : ''
+    U().openSheet(
+      '<div class="sheet-head"><span class="sheet-title">周内节奏</span><button id="wrClose" class="btn sm line">关闭</button></div>' +
+      '<div class="card"><div class="between" style="margin-bottom:8px"><b>近 12 周各星期平均支出</b>' +
+      '<span class="tiny muted">按天平均</span></div>' +
+      C.barList(r.items.map(x => ({ name: x.name, value: x.value, color: top && x.weekday === top.weekday ? '#e2585e' : '#2f6bff' }))) +
+      (tip ? '<div class="small muted" style="margin-top:8px">' + tip + '</div>' : '') + '</div>' +
+      '<div class="small muted">口径：近 84 天的支出按星期几取日平均，含外币账户折算；只是习惯参考，不构成预算建议。</div>'
+    )
+    document.getElementById('wrClose').addEventListener('click', U().closeSheet)
   }
 
   /* ---------- 账单海报 ---------- */
@@ -1530,6 +1583,7 @@ window.Insight = (function () {
   return {
     openReportCenter, openMonthReport, openHealth, openAudit, openYoY, openCatTrend, openStatement, openStatementPicker,
     openGallerySheet, galleryData, openTagManager, openTagReport, makePoster, exportFilteredCsv,
+    openWeekRhythm, weekdayRhythm,
     buildReportImage, showReportImage, exportYearImage,
     openFyReport, fyMonths, fyAggregate,
   }

@@ -25,7 +25,7 @@ function setup({ rows } = {}) {
     openSheet: html => { w.document.querySelector('#sheet').innerHTML = html },
     closeSheet: () => { w.document.querySelector('#sheet').innerHTML = '' },
     toast: m => toasts.push(m),
-    openEditor: t => opened.push(t),
+    openEditor: (...a) => opened.push(a),
     exportCsv: () => {},
     openDemoData: () => {},
   }
@@ -68,6 +68,40 @@ test('输入匹配：分类、期间切换与账目按相关性出现，点选�
     assert.ok(h.toasts.some(m => String(m).includes('餐饮')))
   } finally { h.dom.window.close() }
 })
+
+test('重复上一笔：带出最近一笔金额/分类/账户进入编辑器', async () => {
+  const h = setup({ rows: [txnRow] })
+  try {
+    h.w.Palette.open()
+    await h.turn()
+    const input = h.$('#palInput')
+    input.value = '同款'
+    input.dispatchEvent(new h.w.Event('input', { bubbles: true }))
+    assert.ok(h.$('#palList').textContent.includes('再记一笔同款'))
+    h.$('[data-pal="0"]').click()
+    await h.turn()
+    assert.equal(h.opened.length, 1)
+    assert.equal(h.opened[0][0], null, '新建而非编辑')
+    assert.equal(h.opened[0][1], 'expense', '类型跟随上一笔')
+    assert.equal(h.opened[0][2].amount, '25')
+    assert.equal(h.opened[0][2].categoryId, 1)
+  } finally { h.dom.window.close() }
+})
+
+test('最近使用：选中入口写入本机记忆，重开面板排前', async () => {
+  const h = setup({ rows: [] })
+  try {
+    h.w.Palette.open()
+    const input = h.$('#palInput')
+    input.dispatchEvent(new h.w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    assert.equal(h.opened.length, 1, '首项「记一笔」被执行')
+    const stored = JSON.parse(h.w.localStorage.getItem('ledger10_palette_recent') || '[]')
+    assert.ok(stored.some(x => x.id === 'act:add'), '稳定 id 写入 localStorage')
+    h.w.Palette.open()
+    assert.ok(h.$('#palList').textContent.includes('′ '), '最近使用排前且带 ′ 标记')
+  } finally { h.dom.window.close() }
+})
+
 
 test('键盘操作：ArrowDown/Up 移动选中，Enter 执行首个动作（记一笔）', async () => {
   const h = setup({ rows: [] })
