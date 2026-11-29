@@ -592,55 +592,72 @@ window.UI = (function () {
     } catch (e) { return false }
   }
 
-  async function renderOverview(st) {
-    const box = $('#overview')
+  let overviewRenderVersion = 0
+  function overviewContext(st) {
+    return JSON.stringify([S.mode, reimbKey(), S.activeBookId ? S.activeBookId() : null,
+      st.tab, st.scope, st.year, st.month])
+  }
+
+  async function renderOverview(state) {
+    const box = $('#overview'), version = ++overviewRenderVersion
     if (!box) return
+    const st = { ...state }
     const tab = st.tab || 'home'
-    /* 资产 / 我的页不需要概览：那里有自己的口径卡片，留着只会重复占首屏。
-       明细页要的是「最近几笔」，统计页才是「看总数」的地方 —— 概览卡只在这两处出现。 */
+    const context = overviewContext(state)
+    const current = () => version === overviewRenderVersion && $('#overview') === box &&
+      !$('#mainView.hidden') && context === overviewContext(state)
+    const privateView = () => document.body.classList.contains('privacy')
+    if (privateView()) box.querySelector('.ov-delta')?.remove()
+    if (!current()) return
+    /* 资产 / 我的页不需要概览：那里有自己的口径卡片，留着只会重复占首屏。 */
     if (tab !== 'home' && tab !== 'stats') { box.innerHTML = ''; return }
 
-    /* 终审 P1（3.1 / 3.2）：账本全空时，「0 结余」摘要条与「0 收支」对比条都不展示 ——
-       0 值没有信息量（验收清单：0 数据页面不出现空图表和零值卡）。
-       统计页此时靠 seg + 报表入口 + 「本月还没有支出记录 · 记一笔」指引。 */
-    if ((tab === 'home' || tab === 'stats') && await ledgerEmpty()) { box.innerHTML = ''; return }
+    /* 账本全空时隐藏概览，保留原有的空态记账入口。 */
+    const empty = await ledgerEmpty()
+    if (!current()) return
+    if (empty) { box.innerHTML = ''; return }
 
+    const nowDate = new Date()
     const r = periodRange(st)
     const rows = await S.monthlySummary(r.from, r.to)
-    let income = 0
-    let expense = 0
-    rows.forEach(m => { income += F.toCents(m.income); expense += F.toCents(m.expense) })
+    if (!current()) return
+    const spendOf = summaries => summaries.reduce((sum, row) => sum + F.toCents(row.expense), 0)
+    const income = rows.reduce((sum, row) => sum + F.toCents(row.income), 0)
+    const expense = spendOf(rows)
     const balance = income - expense
     const count = rows.reduce((s, m) => s + Number(m.txn_count || 0), 0)
 
-    /* 月环比（灵感：Cashew / ezBookkeeping 的月对比）：月范围下在支出旁显示「较上月同期 ±%」。
-       口径：当月取「上月 1 日 ~ 同一日」，历史月取完整月对完整月；上月同期无支出则不显示。
-       内联小字，不给首屏 520px 硬线加高度；颜色跟随涨跌配色（data-palette 的 CSS 变量）。 */
+    /* 当前月截至今天，上月截至同一天（短月截至月末）；历史月比较两个整月。 */
     let deltaHtml = ''
-    if (st.scope === 'month') {
+    const isCurMonth = st.scope === 'month' && nowDate.getFullYear() === st.year &&
+      nowDate.getMonth() + 1 === st.month
+    const monthStart = F.monthStart(st.year, st.month)
+    if (tab === 'home' && st.scope === 'month' && monthStart <= nowDate && !privateView()) {
       try {
-        const nowDate = new Date()
-        const isCurMonth = nowDate.getFullYear() === st.year && (nowDate.getMonth() + 1) === st.month
-        const sameDay = isCurMonth ? nowDate.getDate() : new Date(st.year, st.month, 0).getDate()
-        const prevRef = new Date(st.year, st.month - 2, 1)
-        const pFrom = F.iso(new Date(prevRef.getFullYear(), prevRef.getMonth(), 1))
-        const daysInPrev = new Date(prevRef.getFullYear(), prevRef.getMonth() + 1, 0).getDate()
-        const pTo = F.iso(new Date(prevRef.getFullYear(), prevRef.getMonth(), Math.min(sameDay + 1, daysInPrev + 1)))
-        const accs = S.allAccounts ? S.allAccounts() : []
-        const pr = await S.listTransactions({ from: pFrom, to: pTo, limit: 100000 })
-        let prevExpense = 0
-        ;((pr && pr.rows) || []).forEach(t => {
-          if (t.txn_type !== 'expense') return
-          const acc = accs.find(a => String(a.id) === String(t.account_id))
-          prevExpense += F.toBase ? F.toBase(F.toCents(t.amount), (acc && acc.currency) || 'CNY') : F.toCents(t.amount)
-        })
+        const prevStart = new Date(st.year, st.month - 2, 1)
+        const prevDays = new Date(st.year, st.month - 1, 0).getDate()
+        const prevLastDay = Math.min(nowDate.getDate(), prevDays)
+        const prevEnd = isCurMonth ? new Date(st.year, st.month - 2, prevLastDay + 1) : monthStart
+        const endToday = new Date(st.year, st.month - 1, nowDate.getDate() + 1)
+        const [prevRows, currentRows] = await Promise.all([
+          S.monthlySummary(F.iso(prevStart), F.iso(prevEnd)),
+          isCurMonth && F.iso(endToday) !== r.to ? S.monthlySummary(r.from, F.iso(endToday)) : rows,
+        ])
+        if (!current()) return
+        const prevExpense = spendOf(prevRows)
+        const currentExpense = spendOf(currentRows)
         if (prevExpense > 0) {
-          const pct = Math.round((expense - prevExpense) / prevExpense * 100)
-          const up = expense >= prevExpense
-          deltaHtml = '<span class="ov-delta" title="较上月同期" style="font-size:12px;font-weight:600;color:var(--' + (up ? 'expense' : 'income') + ')">' +
-            (up ? '↑' : '↓') + Math.abs(pct) + '%</span>'
+          const pct = Math.round((currentExpense - prevExpense) / prevExpense * 100)
+          const direction = pct > 0 ? '↑' : pct < 0 ? '↓' : ''
+          const color = pct > 0 ? 'expense' : pct < 0 ? 'income' : 'sub'
+          const label = isCurMonth
+            ? '较上月同期（本月1–' + nowDate.getDate() + '日 / 上月1–' + prevLastDay + '日）'
+            : '较上月整月'
+          deltaHtml = '<span class="ov-delta" title="' + label + '" style="font-size:12px;font-weight:600;color:var(--' +
+            color + ')">' + (direction ? direction + Math.abs(pct) + '%' : '持平') + '</span>'
         }
       } catch (e) { /* 环比读失败就静默跳过 */ }
+      if (!current()) return
     }
 
     /* 摘要条只有一行 56px，百万级金额会把收支数字压成「¥13,9…」。
@@ -649,13 +666,6 @@ window.UI = (function () {
       const s = F.money(c)
       return s.length > 11 ? '¥' + F.compactYuan(c) : s
     }
-    const stripCells =
-      '<div class="grid">' +
-      '<div class="cell"><div class="k">支出</div><div class="v num">' + shortMoney(expense) + deltaHtml + '</div></div>' +
-      '<div class="cell"><div class="k">收入</div><div class="v num">' + shortMoney(income) + '</div></div>' +
-      '<div class="cell"><div class="k">笔数</div><div class="v">' + count + '</div></div>' +
-      '</div>'
-
     if (tab === 'stats') {
       /* 终审 3.2：统计页不再重复明细页顶部的「结余」大卡（那里已经有了），
          换成支出/收入对比条 —— 一眼看出本期是净流出还是净流入，结构图让回第一位 */
@@ -674,8 +684,6 @@ window.UI = (function () {
     /* 首页锚点（v1.13 起）：有预算时第一眼该看到的是「今天还能花多少」——
        结余是记账结果，「还能花多少」才是每天做决定时要用的数（v4 建议 3.2）。
        没预算时保留结余，右上角的「›」换成「设预算」，点一下就能设，不额外占高度。 */
-    const nowDate = new Date()
-    const isCurMonth = st.scope === 'month' && nowDate.getFullYear() === st.year && (nowDate.getMonth() + 1) === st.month
     const monthKey = F.monthKey(new Date(st.year, st.month - 1, 1))
     const budRaw = isCurMonth ? S.budgetOf(monthKey, null) : null
     const budgetCents = budRaw != null ? F.toCents(budRaw) : 0
@@ -697,6 +705,7 @@ window.UI = (function () {
           if (due && due >= todayStr && due <= endStr) upcoming += F.toCents(r.amount)
         })
       } catch (e) { /* 周期读不到就不扣，宁可乐观 */ }
+      if (!current()) return
       daily = Math.floor((remain - upcoming) / daysLeft)
     }
     const over = hasBudget && remain < 0
@@ -710,6 +719,13 @@ window.UI = (function () {
     const ovSub = hasBudget && isCurMonth
       ? '<span class="ov-sub">剩 ' + daysLeft + ' 天 · 已用 ' + Math.round(expense / budgetCents * 100) + '%</span>'
       : ''
+    const stripCells =
+      '<div class="grid">' +
+      '<div class="cell"><div class="k">支出</div><div class="v num">' + shortMoney(expense) + (privateView() ? '' : deltaHtml) + '</div></div>' +
+      '<div class="cell"><div class="k">收入</div><div class="v num">' + shortMoney(income) + '</div></div>' +
+      '<div class="cell"><div class="k">笔数</div><div class="v">' + count + '</div></div>' +
+      '</div>'
+
     box.innerHTML =
       '<div class="overview ov-strip" id="ovStrip" role="button" tabindex="0" aria-label="' +
       esc(anchorLabel) + '，点按查看未来 30 天">' +

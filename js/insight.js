@@ -61,7 +61,7 @@ window.Insight = (function () {
       '<button type="button" class="list-item report-entry" id="rpTag"><span class="ico">' + ic('tag') + '</span><span class="grow"><span class="report-title">标签管理</span>' +
       '<span class="small muted report-title">重命名 · 合并 · 删除 · 报表</span></span><span class="muted">›</span></button>' +
       '<button type="button" class="list-item report-entry" id="rpW"><span class="ico">' + ic('calendar') + '</span><span class="grow"><span class="report-title">周内节奏</span>' +
-      '<span class="small muted report-title">近 12 周各星期平均支出 · 找到你的高频消费日</span></span><span class="muted">›</span></button>' +
+      '<span class="small muted report-title">近 12 周各星期平均支出 · 看哪天平均花得最多</span></span><span class="muted">›</span></button>' +
       '</div>' +
       '<button class="btn block" id="rpPoster">' + ic('palette') + ' 生成本月账单海报</button>' +
       '<button class="btn line block" id="rpYearImg" style="margin-top:8px">' + ic('upload') + ' 导出年度报告图片</button>' +
@@ -759,23 +759,52 @@ window.Insight = (function () {
     const today = new Date()
     const from = F.iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 83))
     const to = F.iso(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1))
-    let rows = []
-    try { rows = (await S.listTransactions({ from: from, to: to, type: 'expense', limit: 100000 })).rows || [] } catch (e) { U().toast('读取失败，请重试'); return }
-    if (!rows.length) { U().toast('近 12 周还没有支出记录'); return }
-    const r = weekdayRhythm(rows, today)
-    const C = await charts()
-    const max = r.items.reduce((m, x) => Math.max(m, x.value), 0)
-    const top = max > 0 ? r.items.find(x => x.value === max) : null
-    const tip = top ? '「' + F.escapeHtml(top.name) + '」平均支出最高 · ¥' + F.yuan(top.value) + '/天' : ''
+    const scope = () => JSON.stringify([S.mode, S.state?.uid, S.state?.sourceId, S.activeBookId?.()])
+    const initialScope = scope()
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">周内节奏</span><button id="wrClose" class="btn sm line">关闭</button></div>' +
-      '<div class="card"><div class="between" style="margin-bottom:8px"><b>近 12 周各星期平均支出</b>' +
-      '<span class="tiny muted">按天平均</span></div>' +
-      C.barList(r.items.map(x => ({ name: x.name, value: x.value, color: top && x.weekday === top.weekday ? '#e2585e' : '#2f6bff' }))) +
-      (tip ? '<div class="small muted" style="margin-top:8px">' + tip + '</div>' : '') + '</div>' +
-      '<div class="small muted">口径：近 84 天的支出按星期几取日平均，含外币账户折算；只是习惯参考，不构成预算建议。</div>'
+      '<div id="wrBody"><div class="small muted" role="status">正在读取近 12 周的支出…</div></div>'
     )
+    const body = document.getElementById('wrBody')
+    if (!body) return
+    const sheet = document.getElementById('sheet')
     document.getElementById('wrClose').addEventListener('click', U().closeSheet)
+    const isOpen = () => body.isConnected && sheet.getAttribute('aria-hidden') !== 'true'
+    const result = await S.listTransactions({ from, to, type: 'expense', limit: 100000 }).catch(() => null)
+    if (!isOpen()) return
+    if (scope() !== initialScope) {
+      body.innerHTML = '<div class="empty">账本已变化，请重新打开后查看</div>'
+      return
+    }
+    if (!result) {
+      body.innerHTML = '<div class="empty">读取支出失败，请重新打开后重试</div>'
+      return
+    }
+    const rows = result.rows || []
+    if (!rows.length) {
+      body.innerHTML = '<div class="empty">近 12 周还没有支出记录</div>'
+      return
+    }
+    const { items } = weekdayRhythm(rows, today)
+    const currency = F.currencySym(F.baseCurrency())
+    const money = value => F.escapeHtml(F.moneySym(value, currency))
+    const max = Math.max(0, ...items.map(x => x.value))
+    const top = max > 0 ? items.filter(x => x.value === max) : []
+    const tip = top.length ? top.map(x => '「' + x.name + '」').join('、') + '平均支出最高 · ' + money(max) + '/天' : ''
+    const bars = items.map(x => {
+      const fill = x.value > 0
+        ? '<i class="bar-fill" style="width:' + (x.value / max * 100).toFixed(1) + '%;' +
+          (x.value === max ? 'background:var(--expense)' : '') + '"></i>'
+        : ''
+      return '<div class="bar-item"><span class="name">' + x.name + '</span>' +
+        '<span class="bar-track" aria-hidden="true">' + fill + '</span>' +
+        '<span class="val num">' + money(x.value) + '</span></div>'
+    }).join('')
+    body.innerHTML =
+      '<div class="card"><div class="between" style="margin-bottom:8px"><b>近 12 周各星期平均支出</b></div>' +
+      '<div class="bar-list">' + bars + '</div>' +
+      (tip ? '<div class="small muted" style="margin-top:8px">' + tip + '</div>' : '') + '</div>' +
+      '<div class="small muted">近 84 天（含今天），无支出的日子按 0 计，外币支出折算为基准币种。</div>'
   }
 
   /* ---------- 账单海报 ---------- */
