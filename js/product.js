@@ -5,11 +5,11 @@
   const icon = name => '<svg class="sg-icon" aria-hidden="true"><use href="assets/icons.svg#' + name + '"></use></svg>'
   let revision = 0
   function header(st) {
-    const titles = { home: '收支明细', stats: '收支统计', assets: '我的资产', me: '我的' }
+    const titles = { home: ['收支明细', '每一笔，都心中有数。'], stats: ['收支统计', '看清钱花在哪里。'], assets: ['我的资产', '账户、负债与攒钱计划。'], me: ['我的', '管理账本，也照顾数据。'] }
     const text = titles[st.tab] || titles.home
     let el = document.getElementById('productHeading')
     if (!el) { el = document.createElement('header'); el.id = 'productHeading'; document.querySelector('.topbar').before(el) }
-    el.innerHTML = '<h1>' + text + '</h1>' +
+    el.innerHTML = '<div><div class="sg-eyebrow">拾光记账 <span>SHIGUANG</span></div><h1>' + text[0] + '</h1><p>' + text[1] + '</p></div>' +
       '<button class="btn line sg-heading-add" id="sgHeadingAdd">' + icon('plus') + '记一笔</button>'
     document.getElementById('sgHeadingAdd').onclick = () => U.openEditor(null)
     document.querySelectorAll('#tabbar [data-tab]').forEach(el => {
@@ -26,38 +26,19 @@
     const from = F.iso(new Date(today.getFullYear(), today.getMonth(), today.getDate()))
     const results = await Promise.allSettled([
       S.monthlySummary(from, F.iso(tomorrow)),
-      S.listTransactions({ type: 'expense', limit: 200 }),
-      S.listTransactions({ type: 'expense', from: from, to: F.iso(tomorrow), limit: 1 })
+      S.listTransactions({ type: 'expense', limit: 200 })
     ])
     if (ticket !== revision || st.tab !== 'home') return
-    /* 账本全空时不再整块收起（C5）：原来只剩欢迎卡一条路，最快的「点分类记一笔」
-       反而消失了。空态保留一行常用分类直达，去掉没有信息量的「今天 ¥0.00」。 */
-    if (await U.ledgerEmpty()) {
-      let quickOnEmpty = true
-      try { quickOnEmpty = localStorage.getItem('ledger10_home_quick') !== 'off' } catch (e) { /* 忽略 */ }
-      const emptyRoots = quickOnEmpty ? S.rootCategories('expense').slice(0, 5) : []
-      if (!emptyRoots.length) { target.innerHTML = ''; target.classList.add('hidden'); return }
-      target.innerHTML = '<section class="sg-quickbar card" aria-label="快捷记账">' +
-        '<div class="qb-cats">' +
-        emptyRoots.map(c => '<button data-quick-category="' + c.id + '" aria-label="用「' + F.escapeHtml(c.name) + '」记第一笔">' +
-          '<span class="qb-ic">' + F.escapeHtml(c.icon || '＋') + '</span><span class="qb-lb">' + F.escapeHtml(c.name) + '</span></button>').join('') +
-        '<button id="sgMoreEntry" aria-label="更多分类"><span class="qb-ic qb-ic-more">' + icon('plus') + '</span><span class="qb-lb">更多</span></button>' +
-        '</div></section>'
-      target.querySelectorAll('[data-quick-category]').forEach(b => {
-        b.onclick = () => U.openEditor(null, 'expense', { categoryId: Number(b.dataset.quickCategory), keyboard: true })
-      })
-      const more = document.getElementById('sgMoreEntry')
-      if (more) more.onclick = () => U.openEditor(null)
-      return
-    }
+    /* 终审 P1（3.1）：账本全空时整块收起——「今天 ¥0.00」没有信息量，
+       Welcome 卡的双按钮（记第一笔 / 载入示例数据）就是空账本的动作入口 */
+    if (await U.ledgerEmpty()) { target.innerHTML = ''; target.classList.add('hidden'); return }
     /* 首页可定制：用户可以在「界面与配色」里关掉快捷记账条 */
     let quickOn = true
     try { quickOn = localStorage.getItem('ledger10_home_quick') !== 'off' } catch (e) { /* 忽略 */ }
     if (!quickOn) { target.innerHTML = ''; target.classList.add('hidden'); return }
     const sum = results[0].status === 'fulfilled' ? results[0].value : null
-    let spent = 0
-    if (sum) sum.forEach(r => { spent += F.toCents(r.expense) })
-    const count = results[2].status === 'fulfilled' ? Number(results[2].value.total) : null
+    let spent = 0, count = 0
+    if (sum) sum.forEach(r => { spent += F.toCents(r.expense); count += Number(r.txn_count || 0) })
     const ranks = new Map()
     if (results[1].status === 'fulfilled') results[1].value.rows.forEach(t => {
       if (S.category(t.category_id)) ranks.set(t.category_id, (ranks.get(t.category_id) || 0) + 1)
@@ -73,7 +54,7 @@
       '<button class="qb-today" id="sgToday">' +
       '<span class="qb-k">今天</span>' +
       (sum
-        ? '<span class="qb-v num">' + F.moneySym(spent, F.currencySym(F.baseCurrency())) + '</span><span class="qb-n">支出' + (count == null ? '' : ' · ' + count + ' 笔') + '</span>'
+        ? '<span class="qb-v num">' + F.money(spent) + '</span><span class="qb-n">支出 · ' + count + ' 笔</span>'
         : '<span class="qb-v qb-off">今日收支暂不可用</span>') +
       icon('arrow-right') + '</button>' +
       '<div class="qb-cats">' +
@@ -81,7 +62,7 @@
         '<span class="qb-ic">' + F.escapeHtml(c.icon || '＋') + '</span><span class="qb-lb">' + F.escapeHtml(c.name) + '</span></button>').join('') +
       '<button id="sgMoreEntry" aria-label="更多分类"><span class="qb-ic qb-ic-more">' + icon('plus') + '</span><span class="qb-lb">更多</span></button>' +
       '</div></section>'
-    target.querySelectorAll('[data-quick-category]').forEach(b => b.onclick = () => U.openEditor(null, 'expense', { categoryId: Number(b.dataset.quickCategory), keyboard: true }))
+    target.querySelectorAll('[data-quick-category]').forEach(b => b.onclick = () => U.openEditor(null, 'expense', { categoryId: Number(b.dataset.quickCategory) }))
     document.getElementById('sgMoreEntry').onclick = () => U.openEditor(null)
     document.getElementById('sgToday').onclick = () => {
       Object.assign(st.filters, { type: '', accountId: null, categoryId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false })
@@ -105,8 +86,8 @@
       b.querySelector('.ic').innerHTML = icon(icons[b.dataset.tab])
       if (b.dataset.tab === 'add') b.insertAdjacentHTML('beforeend', '<span class="sg-nav-add-label">记一笔</span>')
     })
-    nav.insertAdjacentHTML('afterbegin', '<div class="sg-sidebar-brand">' + icon('sun') + '<b>拾光记账</b></div>')
-    nav.insertAdjacentHTML('beforeend', '<div class="sg-sidebar-foot">v' + ((window.App && window.App.version) || '—') + '</div>')
+    nav.insertAdjacentHTML('afterbegin', '<div class="sg-sidebar-brand">' + icon('sun') + '<b>拾光记账</b><span>记下生活，花得从容。</span></div>')
+    nav.insertAdjacentHTML('beforeend', '<div class="sg-sidebar-foot">随手记录，好好生活。<small>v' + ((window.App && window.App.version) || '—') + ' · 数据由你掌握</small></div>')
     const guest = document.getElementById('guestBtn')
     if (guest) guest.innerHTML = icon('plus') + '开始记账'
     document.querySelectorAll('.auth-logo').forEach(el => { if (el.closest('#authView')) el.innerHTML = icon('sun') })
@@ -117,5 +98,3 @@
     })
   })
 })()
-
-

@@ -29,10 +29,16 @@
     legal: 'js/legal.js',
     demo: 'js/demo.js',
     manage: 'js/manage.js',
-    palette: 'js/palette.js',
+    lock: 'js/lock.js',
+    networth: 'js/networth.js',
+    voice: 'js/voice.js',
+    mp: 'js/mp.js',
+    errmap: 'js/errmap.js',
+    aiq: 'js/aiq.js',
+    integrity: 'js/integrity.js',
+    subscribe: 'js/subscribe.js',
     papaparse: 'js/vendor/papaparse.min.js',
     csv: 'js/csv.js',
-    snapshot: 'js/snapshot.js',
   }
   const GLOBAL = {
     smart: 'Smart',
@@ -51,10 +57,16 @@
     legal: 'Legal',
     demo: 'Demo',
     manage: 'Manage',
-    palette: 'Palette',
+    lock: 'Lock',
+    networth: 'NetWorth',
+    voice: 'Voice',
+    mp: 'Mp',
+    errmap: 'ErrMap',
+    aiq: 'AIQ',
+    integrity: 'Integrity',
+    subscribe: 'Subscribe',
     papaparse: 'Papa',
     csv: 'LedgerCsv',
-    snapshot: 'Snapshot',
   }
   const cache = {}
 
@@ -67,7 +79,10 @@
     if (cache[src]) return cache[src]
     const p = new Promise((resolve, reject) => {
       const s = document.createElement('script')
-      s.src = src
+      /* v1.26：懒加载模块也走压缩产物。SRC 表里仍写 js/x.js（源文件路径），
+         这里运行时映射到 js/x.min.js —— 这样「断言 SRC 表内容」的测试不用改。
+         vendor 里的 papaparse 已经是 .min.js，不重复映射。 */
+      s.src = /\/vendor\//.test(src) ? src : src.replace(/\.js$/, '.min.js')
       s.async = false
       /* 打标记，方便在 DevTools / 自动化测试里区分「首屏脚本」与「懒加载脚本」 */
       s.setAttribute('data-lazy', nameOf(src))
@@ -89,9 +104,10 @@
   }
 
   function preload() {
-    const go = () => {
-      Object.keys(SRC).forEach(k => { if (PRELOAD_SKIP.indexOf(k) < 0) need(k) })
-    }
+    /* v1.24：只预取 charts。原来除 5 个例外全预取（21 个 584KB），线上实测白跑流量 */
+    const c = navigator.connection
+    if (c && (c.saveData || /2g|3g/.test(String(c.effectiveType || '')))) return
+    const go = () => need('charts')
     try {
       if (typeof requestIdleCallback === 'function') requestIdleCallback(go, { timeout: 3000 })
       else setTimeout(go, 900)
@@ -102,9 +118,6 @@
   function csv() {
     return need('papaparse').then(() => need('csv'))
   }
-
-  /* 空闲预取时跳过 CSV 组合：只有点导入/导出才需要，预取了就白占一次下载 */
-  const PRELOAD_SKIP = ['papaparse', 'csv']
 
   function loaded(name) { return !!(GLOBAL[name] && window[GLOBAL[name]]) }
 

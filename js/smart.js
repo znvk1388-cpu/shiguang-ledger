@@ -91,8 +91,15 @@ window.Smart = (function () {
       case 'category':
         return rule.op === 'equals' ? catName === v : catName.indexOf(v) >= 0
       case 'note':
-      default:
-        return rule.op === 'equals' ? note === v : note.indexOf(v) >= 0
+      default: {
+        if (rule.op === 'equals') return note === v
+        if (note.indexOf(v) >= 0) return true
+        /* 纠正记忆「转正」出来的关键词是归一化过的（去掉了空白、数字和标点），
+           原文里往往夹着空格或金额，裸 indexOf 会漏掉。用同一套归一化再比一次；
+           归一化后为空的值（例如纯数字）不参与，否则会变成「永远命中」。 */
+        const nv = normNote(v)
+        return nv.length >= 2 && normNote(note).indexOf(nv) >= 0
+      }
     }
   }
 
@@ -165,7 +172,8 @@ window.Smart = (function () {
 
   /* ---------------- 一·五、分类纠正记忆 ----------------
      用户改了 AI / 规则给出的分类时，记住「这条备注 → 这个分类」，下次自动套用。
-     表结构不可改，记忆只存本机 localStorage，可在「记账规则」页查看与删除。 */
+     表结构不可改，记忆只存本机 localStorage，可在「记账规则」页查看、删除，
+     或在一键「转正」成正式规则（promoteCatFix）之后改条件、调顺序、应用到历史。 */
   const CATFIX_KEY = 'ledger10_catfix'
   /* 归一化备注：去掉空白、数字、标点与金额单位，留下可复用的「关键词」 */
   function normNote(s) {
@@ -236,6 +244,41 @@ window.Smart = (function () {
   }
   function removeCatFix(id) { saveCatFixes(listCatFixes().filter(f => f.id !== id)) }
   function clearCatFixes() { saveCatFixes([]) }
+
+  /* 命中次数：学习次数（n）与自动套用次数（used）取大，用来判断「这条记忆稳不稳定」 */
+  function fixHits(f) {
+    return Math.max(Number(f && f.n) || 0, Number(f && f.used) || 0)
+  }
+  /* 同一条记忆命中这么多次后，才值得占一个正式规则的位置 */
+  const PROMOTE_HITS = 2
+
+  /* 纠正记忆一键「转正」为正式规则。
+     记忆是隐性的：能自动套用，但看不见条件、不能调顺序、也没法应用到历史账目。
+     转正之后它变成规则列表里的一条，用户能改条件、能上移优先、能「应用到已有」；
+     同时把原来的记忆条目撤掉，避免同一件事在两处各存一份、日后改了一处另一处打架。
+     返回新建的规则；已有等价规则时只撤记忆，不重复建（返回 null）。 */
+  function promoteCatFix(id) {
+    const fix = listCatFixes().find(f => f.id === id)
+    if (!fix) return null
+    const cid = Number(fix.categoryId) || null
+    if (!cid || !S.category(cid)) return null      /* 分类已被删掉，没什么可转的 */
+    const rules = listRules()
+    const dup = rules.find(r => r.field === 'note' && r.op === 'contains' &&
+      String(r.value) === String(fix.kw) && Number(r.setCategoryId) === cid)
+    removeCatFix(id)
+    if (dup) return null
+    const rule = {
+      id: uid(), on: true,
+      name: ('「' + fix.kw + '」自动归类').slice(0, 16),
+      field: 'note', op: 'contains', value: fix.kw,
+      setType: null, setCategoryId: cid, setAccountId: null, addTags: [],
+    }
+    /* 插到规则最前面：纠正记忆原本就排在所有规则之前，转正不能让它反而被
+       下面的泛规则盖掉。顺序本身是优先级，用户随时可以再调。 */
+    rules.unshift(rule)
+    saveRules(rules)
+    return rule
+  }
 
   /* 首次进入时铺一套常用规则（只铺一次，用户可随意改/删） */
   const SEED_FLAG = 'ledger10_rules_seeded'
@@ -325,27 +368,17 @@ window.Smart = (function () {
      用户往往先记了账才想到「以后这类都归到 X」。 */
   async function openRuleApply(rule) {
     const esc = F.escapeHtml
-    const identity = () => {
-      const id = S.mode === 'cloud' ? S.state && S.state.uid : S.mode === 'guest' ? S.state && S.state.sourceId : ''
-      return id ? JSON.stringify([S.mode, String(id), S.currentBookId()]) : ''
-    }
-    const scope = identity()
-    if (!scope) { U().toast('无法确认当前账号或账本，请重新打开'); return }
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">应用到已有账目</span><button id="raClose" class="btn sm line">关闭</button></div>' +
       '<div class="card" style="box-shadow:none;background:var(--brand-soft)"><div class="small">当 ' + ruleCondText(rule) + '</div>' +
       '<div class="small" style="color:var(--brand);margin-top:2px">' + (ruleActsText(rule).join(' · ') || '未设置动作') + '</div></div>' +
       '<p class="small muted">正在检查最近 1000 笔账目…</p><div id="raBody"></div>')
     document.getElementById('raClose').addEventListener('click', U().closeSheet)
-    const originalBody = document.getElementById('raBody')
-    const active = () => identity() === scope && document.getElementById('raBody') === originalBody &&
-      originalBody && !originalBody.closest('[aria-hidden="true"]')
     let res
     try { res = await S.listTransactions({ limit: 1000 }) } catch (e) {
-      if (active()) originalBody.innerHTML = '<div class="err">读取账目失败：' + esc(e.message || '请重试') + '</div>'
+      document.getElementById('raBody').innerHTML = '<div class="err">读取账目失败：' + esc(e.message || '请重试') + '</div>'
       return
     }
-    if (!active()) { U().toast('账号、账本或面板已切换，请重新打开核对'); return }
     const hits = []
     ;(res.rows || []).forEach(t => {
       if (!matchOne(rule, matchCtx(t))) return
@@ -373,24 +406,20 @@ window.Smart = (function () {
     const btn = document.getElementById('raRun')
     btn.addEventListener('click', async () => {
       if (btn.disabled) return
-      if (!active()) { U().toast('账号、账本或面板已切换，请重新打开核对'); return }
       btn.disabled = true
-      let ok = 0, conflict = 0, uncertain = false, stopped = false
+      let ok = 0, conflict = 0, fail = 0
       for (let i = 0; i < hits.length; i++) {
-        if (!active()) { stopped = true; break }
         btn.textContent = '应用中 ' + (i + 1) + ' / ' + hits.length
         try {
           await S.updateTransaction(hits[i].t.id, hits[i].patch, hits[i].t.updated_at)
-          if (!active()) { uncertain = true; stopped = true; break }
           ok++
         } catch (e) {
           if (e && e.code === 'CONFLICT') conflict++
-          else { uncertain = true; break }
+          else fail++
         }
       }
-      U().toast('已确认更新 ' + ok + ' 笔' + (conflict ? '，' + conflict + ' 笔被其他设备改过已跳过' : '') +
-        (uncertain ? '；有一笔结果待核对，请检查账目与同步状态，未继续处理后续记录' : stopped ? '；账号、账本或面板已切换，请核对后续记录' : ''))
-      if (active()) U().closeSheet()
+      U().toast('已更新 ' + ok + ' 笔' + (conflict ? '，' + conflict + ' 笔被其他设备改过已跳过' : '') + (fail ? '，' + fail + ' 笔失败' : ''))
+      U().closeSheet()
       if (window.App && window.App.refresh) window.App.refresh()
     })
   }
@@ -412,8 +441,10 @@ window.Smart = (function () {
     /* 分类纠正记忆：用户改过的分类会排在规则之前生效 */
     const fixes = listCatFixes()
     if (fixes.length) {
+      const ready = fixes.filter(f => fixHits(f) >= PROMOTE_HITS).length
       html += '<div class="divider">我纠正过的分类（' + fixes.length + '）</div>' +
-        '<div class="small muted" style="margin-bottom:8px">你改过 AI / 规则给出的分类后，这里会记住「关键词 → 分类」，下次自动套用。优先级高于下面的规则。</div>' +
+        '<div class="small muted" style="margin-bottom:8px">你改过 AI / 规则给出的分类后，这里会记住「关键词 → 分类」，下次自动套用。优先级高于下面的规则。' +
+        (ready ? '命中 ' + PROMOTE_HITS + ' 次以上的可以一键转成正式规则——能改条件、调顺序、批量应用到历史账目。' : '同一条记忆命中 ' + PROMOTE_HITS + ' 次后，就能一键转成正式规则。') + '</div>' +
         fixes.map(f => {
           const cat = S.category(f.categoryId)
           const name = cat ? (cat.parent_id ? S.categoryName(cat.parent_id) + '/' + cat.name : cat.name) : '（已删除的分类）'
@@ -422,6 +453,7 @@ window.Smart = (function () {
             '<div class="grow"><div style="font-weight:600">「' + F.escapeHtml(f.kw) + '」→ ' + F.escapeHtml((cat && cat.icon ? cat.icon + ' ' : '') + name) + '</div>' +
             '<div class="small muted">' + (kindLabel ? kindLabel + ' · ' : '') + '已套用 ' + (f.used || 0) + ' 次 · 学习于 ' +
             F.isoDay(new Date(f.at || Date.now()).toISOString()) + '</div></div>' +
+            (fixHits(f) >= PROMOTE_HITS && S.category(f.categoryId) ? '<button class="btn sm" data-cfpromote="' + f.id + '" style="flex:none">转正</button>' : '') +
             '<button class="btn sm danger" data-cfdel="' + f.id + '" style="flex:none">忘掉</button>' +
             '</div>'
         }).join('') +
@@ -502,10 +534,19 @@ window.Smart = (function () {
     })
     const cfClear = document.getElementById('cfClear')
     if (cfClear) cfClear.addEventListener('click', async () => {
-      if (!(await confirmSheet({ title: '清空纠正记忆', danger: true, okText: '清空', body: '清空全部纠正记忆？之后不再自动套用你改过的分类。' }))) return
+      if (!await window.UI.confirm('清空全部纠正记忆？之后不再自动套用你改过的分类。')) return
       clearCatFixes()
       U().toast('已清空纠正记忆')
       openRuleManager()
+    })
+    /* 一键转正：把稳的记忆变成看得见、能编辑、能应用到历史的正式规则 */
+    document.querySelectorAll('#sheet [data-cfpromote]').forEach(b => {
+      b.addEventListener('click', () => {
+        const id = b.getAttribute('data-cfpromote')
+        const rule = promoteCatFix(id)
+        U().toast(rule ? '已转成规则，可在下面编辑' : '已有相同规则，已撤掉这条记忆')
+        openRuleManager()
+      })
     })
     document.querySelectorAll('#sheet [data-rldel]').forEach(b => {
       b.addEventListener('click', () => {
@@ -633,8 +674,8 @@ window.Smart = (function () {
     listRules, saveRules, applyRules, normCtx, guessCategoryId, openRuleManager, seedDefaultRules,
     openRuleApply, rulePatch, ruleCondText, ruleActsText,
     normNote, listCatFixes, learnCategoryFix, suggestCategoryFix, matchCatFix, removeCatFix, clearCatFixes,
+    promoteCatFix, fixHits, PROMOTE_HITS,
     noteSuggestions, invalidateNoteCache,
     aiParse, openAiSheet,
   }
 })()
-

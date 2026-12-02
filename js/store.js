@@ -23,15 +23,6 @@ window.Store = (function () {
      fetchAll 也会按「实际返回条数」推进游标，不会漏行。 */
   const PAGE = 1000
 
-  /* 一次读全量的硬上限（导出 / 备份 / 报表共用）。
-     超过就必须报错而不是截断：账目少了但没人知道，比功能不可用更严重。 */
-  const ROW_CAP = 100000
-  function tooManyRows() {
-    const e = new Error('账目数量超过 ' + ROW_CAP + ' 条，本次读取不完整，请缩小范围后重试')
-    e.code = 'TOO_MANY_ROWS'
-    return e
-  }
-
   /* 幂等标记：写在 tags 数组里的 `_op:<操作ID>`。
      服务端没有开放改表（无 DDL 工具），所以用行内标记实现
      「同一操作重复提交只落一条」，并且只对带 tags 的表生效。 */
@@ -114,25 +105,26 @@ window.Store = (function () {
     await loadBooks()
   }
   /* 删除账本：其下账目/预算/周期/目标转移到剩余的第一个账本。
-     P0 修复：旧实现四个 update 不做任何校验，RLS 拦下时返回空数组被静默吞掉，
-     随后账本删除成功 → 子行 book_id 悬空，数据在任何账本视图里永久不可见。
-     现在搬移后逐表复核「旧账本名下无残留」，有残留即中止删除让用户重试。
-     （注意不能直接用 mustAffect 判断 update：目标账本下本来就没有该类数据时，
-     返回空数组是合法结果。） */
+     以前四张子表的 update 不校验结果：请求被 RLS 拦下时返回空数组、静默失败，
+     随后账本照样删成功，这些行的 book_id 就悬空了——在任何账本视图里都查不到，
+     等于永久丢数据。
+     这里不能直接用 mustAffect：账本里本来就没有预算/目标时 update 也返回 0 行，
+     和「被拦下」无法区分。所以改为「先搬、再回查残留」，任一张表还留有该账本的行就中止，
+     账本不删。搬移本身是幂等的（把 book_id 改成目标账本），重试安全。 */
   async function deleteBook(id) {
     if (state.books.length <= 1) throw new Error('至少保留一个账本')
     const target = state.books.find(b => b.id !== id)
     if (!target) throw new Error('至少保留一个账本')
-    const TABLES = ['transactions', 'budgets', 'recurring_rules', 'savings_goals']
-    for (const t of TABLES) {
-      const res = await db().from(t).update({ book_id: target.id }).eq('book_id', id).select()
-      if (res.error) throw res.error
+    const tables = ['transactions', 'budgets', 'recurring_rules', 'savings_goals']
+    for (const table of tables) {
+      const res = await db().from(table).update({ book_id: target.id }).eq('book_id', id).select()
+      if (res && res.error) throw res.error
     }
-    for (const t of TABLES) {
-      const probe = await db().from(t).select('id').eq('book_id', id).limit(1)
-      if (probe.error) throw probe.error
-      if (probe.data && probe.data.length) {
-        throw new Error('账本下还有数据未能转移到「' + (bookName(target.id) || '默认账本') + '」，已中止删除，请重试')
+    for (const table of tables) {
+      const left = await db().from(table).select('id').eq('book_id', id).limit(1)
+      if (left && left.error) throw left.error
+      if (left && Array.isArray(left.data) && left.data.length) {
+        throw new Error('账本里还有数据没能搬走，为避免丢账目，这次没有删除。请重试或先手动整理')
       }
     }
     mustAffect(unwrap(await db().from('books').delete().eq('id', id).select()), '删除账本')
@@ -164,22 +156,13 @@ window.Store = (function () {
     mustAffect(unwrap(await db().from('savings_goals').delete().eq('id', id).select()), '删除目标')
     await loadGoals()
   }
-  /* 存入/取出：delta 为元，可正可负。
-     用调用时的余额快照做条件更新。金额相同并不能证明是同一操作：两台设备
-     可能恰好各存入相同金额，因此 0 行受影响时一律要求核对，不能误报成功。
-     服务端暂没有操作 ID 去重能力，响应丢失后也保守提示「可能已生效」。 */
-  async function goalDeposit(id, delta, baseSaved) {
+  /* 存入/取出：delta 为元，可正可负 */
+  async function goalDeposit(id, delta) {
     const g = state.goals.find(x => x.id === id)
     if (!g) throw new Error('目标不存在')
-    const base = baseSaved != null ? Number(baseSaved) : Number(g.saved_amount)
-    const next = Math.max(0, base + Number(delta))
-    const patch = { saved_amount: next, done: next >= Number(g.target_amount) }
-    const res = await db().from('savings_goals').update(patch).eq('id', id).eq('saved_amount', base).select()
-    if (res.error) throw res.error
-    if (res.data && res.data.length) { await loadGoals(); return next }
-    const e = new Error('目标余额已变化，本次操作可能已经生效。请先刷新核对余额，再决定是否重新操作')
-    e.code = 'CONFLICT'
-    throw e
+    const next = Math.max(0, Number(g.saved_amount) + Number(delta))
+    await updateGoal(id, { saved_amount: next, done: next >= Number(g.target_amount) })
+    return next
   }
 
   async function loadAccounts() {
@@ -277,15 +260,6 @@ window.Store = (function () {
     await loadCategories()
     return rows[0]
   }
-  /* 分类改名/换图标/换色（B1）。以前只能新增，名字打错就永久错着，
-     是和钱迹/随手记差距最直观的一处。父分类用 parent_id 表达，不在这里改层级。 */
-  async function updateCategory(id, patch) {
-    const p = Object.assign({}, patch)
-    delete p.id
-    delete p.created_at
-    mustAffect(unwrap(await db().from('categories').update(p).eq('id', id).select()), '修改分类')
-    await loadCategories()
-  }
   async function deleteCategory(id) {
     mustAffect(unwrap(await db().from('categories').delete().eq('id', id).select()), '删除分类')
     await loadCategories()
@@ -293,7 +267,10 @@ window.Store = (function () {
 
   /* ---------- 交易 ---------- */
   function buildTxnQuery(o, count) {
-    let q = db().from('transactions').select('*', count ? { count: 'exact' } : undefined)
+    /* o.cols：只取聚合真正需要的列（资金流向只要三列），服务端按列裁剪后
+       同样的分页拉全量，payload 小 3~4 倍。cleanTags 只处理带 tags 数组的行，无副作用。 */
+    const cols = o.cols || '*'
+    let q = db().from('transactions').select(cols, count ? { count: 'exact' } : undefined)
     if (state.bookId != null && !o.ignoreBook) q = q.eq('book_id', state.bookId)
     if (o.from) q = q.gte('occurred_at', o.from)
     if (o.to) q = q.lt('occurred_at', o.to)
@@ -354,10 +331,6 @@ window.Store = (function () {
       from += got                            /* 按实际返回条数推进，不受服务端上限影响 */
       if (total && from >= total) break
     }
-    /* 调用方要「全部」（limit 顶到上限）但库里还有更多 —— 这时返回的行是残缺的。
-       以前这种情况会静默截断，导出的 CSV / 报表会少数据而用户毫不知情，
-       比直接报错糟糕得多，所以这里必须抛出去。 */
-    if (want >= ROW_CAP && total > rows.length) throw tooManyRows()
     return { rows: rows.slice(0, want), total: total || rows.length }
   }
 
@@ -393,27 +366,7 @@ window.Store = (function () {
     return res.data
   }
 
-  /* 交易只有一个 amount，无法同时表达不同币种的转出、转入金额。
-     所有写入入口共用此校验，导入和模板等路径也不能绕过。 */
-  function assertTransferCurrency(t) {
-    if (!t || t.txn_type !== 'transfer') return
-    const account = id => id == null ? null : state.accounts.find(a => a.id != null && String(a.id) === String(id))
-    const from = account(t.account_id)
-    const to = account(t.to_account_id)
-    if (!from || !to) {
-      const e = new Error('转账账户不存在，请刷新后重新选择账户')
-      e.code = 'TRANSFER_ACCOUNT_REQUIRED'
-      throw e
-    }
-    if (String(from.currency || 'CNY').toUpperCase() !== String(to.currency || 'CNY').toUpperCase()) {
-      const e = new Error('暂不支持跨币种转账，请选择同币种账户')
-      e.code = 'CROSS_CURRENCY_TRANSFER'
-      throw e
-    }
-  }
-
   async function addTransaction(t) {
-    assertTransferCurrency(t)
     if (t.book_id == null) t.book_id = currentBookId()
     const rows = unwrap(await db().from('transactions').insert(t).select())
     return rows[0]
@@ -426,14 +379,6 @@ window.Store = (function () {
        · 记录还在、只是版本变了 → 冲突（CONFLICT），让用户选怎么处理
        · 记录压根不在 / 不属于我 → RLS_NO_ROWS（沿用 mustAffect 的提示） */
   async function updateTransaction(id, patch, expectUpdatedAt) {
-    /* 局部 patch 也必须校验完整交易，不能只改一个账户来绕过币种约束。 */
-    if (patch.txn_type == null || (patch.txn_type === 'transfer' &&
-        (patch.account_id == null || patch.to_account_id == null))) {
-      const current = await getTransaction(id)
-      if (current) assertTransferCurrency(Object.assign({}, current, patch))
-    } else {
-      assertTransferCurrency(patch)
-    }
     let q = db().from('transactions').update(patch).eq('id', id)
     if (expectUpdatedAt) q = q.eq('updated_at', expectUpdatedAt)
     const rows = unwrap(await q.select())
@@ -521,11 +466,25 @@ window.Store = (function () {
       content_type: f.type,
     }))
     if (!rows.length) return []
+    /* 幂等：文件已经传上去了、只有元数据这一行失败时，重放不能插出两条指向同一张图的行 */
+    const paths = rows.map(r => r.storage_path).filter(Boolean)
+    if (paths.length) {
+      const chk = await db().from('attachments').select('storage_path').in('storage_path', paths)
+      if (chk.error) throw chk.error
+      const have = {}
+      ;(chk.data || []).forEach(r => { have[r.storage_path] = 1 })
+      const fresh = rows.filter(r => !have[r.storage_path])
+      if (!fresh.length) return []
+      return unwrap(await db().from('attachments').insert(fresh).select())
+    }
     return unwrap(await db().from('attachments').insert(rows).select())
   }
 
   async function removeAttachment(id, path) {
-    mustAffect(unwrap(await db().from('attachments').delete().eq('id', id).select()), '删除凭证')
+    /* 幂等：这一行本来就不在了，说明上次其实删成功了，不当作失败
+       （否则这条操作会永远卡在「待上传」里） */
+    const res = await db().from('attachments').delete().eq('id', id).select()
+    if (res && res.error) throw res.error
     try { await window.Cloud.cloud.storage.remove([path]) } catch (e) { /* 忽略 */ }
   }
 
@@ -589,10 +548,7 @@ window.Store = (function () {
   }
 
   /* ---------- 周期记账 ---------- */
-  async function listRecurring(options) {
-    if (options && options.ignoreBook) {
-      return fetchAllRows(() => db().from('recurring_rules').select('*').order('id', { ascending: true }))
-    }
+  async function listRecurring() {
     let q = db().from('recurring_rules').select('*').order('id', { ascending: true })
     if (state.bookId != null) q = q.eq('book_id', state.bookId)
     const res = await q
@@ -600,7 +556,6 @@ window.Store = (function () {
     return res.data || []
   }
   async function addRecurring(rule) {
-    assertTransferCurrency(rule)
     if (rule.book_id == null) rule.book_id = currentBookId()
     const rows = unwrap(await db().from('recurring_rules').insert(rule).select())
     return rows[0]
@@ -637,45 +592,40 @@ window.Store = (function () {
     return out
   }
 
-  /* 周期补记标记（与游客侧同款）：`_op:rec:<规则id>:<日期>`。
-     用于识别已经完成的补记和中断后的重跑；前端先查后写不能保证跨设备并发唯一，
-     那需要服务端唯一约束或事务支持。 */
-  function recOpTag(ruleId, day) { return OP_TAG + 'rec:' + ruleId + ':' + day }
-
-  /* 打开应用时把到期的周期账目补记出来，每轮最多 24 条防误刷 */
+  /* 打开应用时把到期的周期账目补记出来，每轮最多 24 条防误刷。
+     补账与推进 last_run_date 是两步写入，中间失败过的话下次启动会重算同一批日期；
+     所以每笔都盖 `_op:auto-<规则id>-<日期>`，重算时先查标记：已补过的只推进游标，
+     不会重复记一笔。游标落库同样校验 —— 补账成功但游标没推进，下次启动还会再来。 */
   async function applyRecurring(nowDate) {
     const rules = unwrap(await db().from('recurring_rules').select('*').eq('active', true))
     const today = window.Fmt.dstr(nowDate || new Date())
     let generated = 0
     for (const r of rules) {
-      assertTransferCurrency(r)
       const startDay = String(r.start_date).slice(0, 10)
+      const before = r.last_run_date
       let cursor = window.Fmt.nextDue(r.last_run_date, startDay, r.freq)
       let guard = 0
       const inserts = []
       while (cursor && cursor <= today && guard < 24) {
         if (cursor >= startDay) {
-          const d = parseDay(cursor)
-          d.setHours(12, 0, 0, 0)
-          /* auto 标记写在 tags 里（不改表结构），明细里显示「自动」并可批量撤销；
-             `_op:rec:…` 是防重标记，读回时 cleanTags 会摘掉 */
-          /* 规则创建的操作 ID 不是本期账目的身份，不能继承。
-             交易单号同样只属于原始账目，不应复制到后续每一期。 */
-          const tags = (Array.isArray(r.tags) ? r.tags : []).filter(t =>
-            typeof t !== 'string' || (t.slice(0, OP_TAG.length) !== OP_TAG && t.slice(0, ORD_TAG.length) !== ORD_TAG))
-          if (tags.indexOf('auto') < 0) tags.push('auto')
-          tags.push(recOpTag(r.id, cursor))
-          /* 幂等查重：另一台设备可能已经把这一天补过了 */
-          const dup = await hasOp('transactions', 'rec:' + r.id + ':' + cursor)
-          if (!dup) {
+          const op = 'auto-' + r.id + '-' + cursor
+          if (await hasOp('transactions', op)) {
+            r.last_run_date = cursor          /* 这一笔上次已经补过，只把游标推上去 */
+          } else {
+            const d = parseDay(cursor)
+            d.setHours(12, 0, 0, 0)
+            /* auto 标记写在 tags 里（不改表结构），明细里显示「自动」并可批量撤销 */
+            const tags = (Array.isArray(r.tags) ? r.tags.slice() : [])
+            if (tags.indexOf('auto') < 0) tags.push('auto')
+            tags.push(opTag(op))
             inserts.push({
               txn_type: r.txn_type, amount: Number(r.amount), occurred_at: window.Fmt.iso(d),
               account_id: r.account_id, to_account_id: r.to_account_id, category_id: r.category_id,
               note: r.note || '', tags: tags, reimbursable: !!r.reimbursable,
               book_id: r.book_id || currentBookId(),
             })
+            r.last_run_date = cursor
           }
-          r.last_run_date = cursor
         }
         cursor = window.Fmt.nextDue(cursor, startDay, r.freq)
         guard++
@@ -683,12 +633,12 @@ window.Store = (function () {
       if (inserts.length) {
         const ins = await db().from('transactions').insert(inserts)
         if (ins.error) throw ins.error
+        generated += inserts.length
       }
-      if (r.last_run_date) {
+      if (r.last_run_date !== before) {
         const up = await db().from('recurring_rules').update({ last_run_date: r.last_run_date }).eq('id', r.id)
-        if (up.error) throw up.error
+        if (up && up.error) throw up.error
       }
-      generated += inserts.length
     }
     return generated
   }
@@ -715,7 +665,7 @@ window.Store = (function () {
     return res.data || []
   }
   async function monthlySummaryLocal(from, to) {
-    const { rows } = await listTransactions({ from, to, limit: 100000 })
+    const { rows } = await listTransactions({ from, to, limit: 100000, cols: 'occurred_at,amount,txn_type,account_id' })
     const map = curMap()
     const byMonth = {}
     ;(rows || []).forEach(t => {
@@ -735,7 +685,7 @@ window.Store = (function () {
     return res.data || []
   }
   async function categorySummaryLocal(from, to, kind) {
-    const { rows } = await listTransactions({ from, to, limit: 100000 })
+    const { rows } = await listTransactions({ from, to, limit: 100000, cols: 'occurred_at,amount,txn_type,account_id,category_id' })
     const map = curMap()
     const byCat = {}
     ;(rows || []).filter(t => t.txn_type === kind).forEach(t => {
@@ -755,9 +705,8 @@ window.Store = (function () {
     /* 全部账本视图下合并各账本同月预算 */
     return list.reduce((s, b) => s + Number(b.amount), 0)
   }
-  async function setBudget(monthKey, categoryId, amount, explicitBookId) {
-    /* 第四参数由待上传队列冻结，重试时不能跟着当前选中的账本变化。 */
-    const bookId = explicitBookId != null ? explicitBookId : currentBookId()
+  async function setBudget(monthKey, categoryId, amount) {
+    const bookId = currentBookId()
     const existing = state.budgets.find(x =>
       x.month_key === monthKey && (x.category_id || 0) === (categoryId || 0) &&
       (x.book_id || 0) === (bookId || 0))
@@ -798,22 +747,9 @@ window.Store = (function () {
     return { count: rows.length, bytes: total }
   }
 
-  /* 导出全部（CSV 用）。
-     注意：listTransactions 在超过 ROW_CAP 时会抛 TOO_MANY_ROWS，
-     这里换成对用户有意义的说法（告诉他怎么办），而不是把内部错误透出去。 */
+  /* 导出全部（CSV 用） */
   async function exportAll() {
-    let res
-    try {
-      res = await listTransactions({ limit: ROW_CAP })
-    } catch (e) {
-      if (e && e.code === 'TOO_MANY_ROWS') {
-        const err = new Error('账目已超过 ' + ROW_CAP + ' 条，无法一次性导出 CSV；请按年份分批导出（统计 → 年度 → 导出）。')
-        err.code = 'TOO_MANY_ROWS'
-        throw err
-      }
-      throw e
-    }
-    const rows = res.rows
+    const { rows } = await listTransactions({ limit: 100000 })
     const atts = await listAttachments(rows.map(r => r.id))
     return rows.map(r => {
       const c = r.category_id ? category(r.category_id) : null
@@ -834,7 +770,10 @@ window.Store = (function () {
     })
   }
 
-  /* 净资产月度序列：最近 n 个月每月末的所有账户合计（分），供趋势图用 */
+  /* 净资产月度序列：最近 n 个月每月末的所有账户合计（分），供趋势图用。
+     注意：必须过滤 deleted_at。回收站里的软删账目不计入净资产
+     （accountBalances 也是这个口径），否则图上最后一个月末的点
+     会和页面上那个大数字对不上。 */
   async function netWorthSeries(months) {
     const n = months || 12
     const rows = await fetchAllRows(() =>
@@ -872,7 +811,7 @@ window.Store = (function () {
   return {
     state, init, seedPresets,
     accounts, allAccounts, accountName, categoryName, category, rootCategories, childCategories,
-    addAccount, updateAccount, deleteAccount, addCategory, updateCategory, deleteCategory,
+    addAccount, updateAccount, deleteAccount, addCategory, deleteCategory,
     listTransactions, getTransaction, addTransaction, updateTransaction, deleteTransaction,
     restoreTransaction, purgeTransaction, listTemplates, addTemplate, updateTemplate, deleteTemplate,
     listAttachments, addAttachments, removeAttachment, uploadImage, uploadImageBlob, imageUrl, compressImage,
@@ -887,5 +826,3 @@ window.Store = (function () {
     hasOp, opTag, OP_TAG, cleanTags, fetchAllRows, PAGE, listAllAttachments, uploadFile,
   }
 })()
-
-

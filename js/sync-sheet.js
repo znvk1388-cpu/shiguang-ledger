@@ -19,6 +19,90 @@ window.SyncSheet = (function () {
 
   const STATE_LABEL = { pending: '待上传', failed: '上次失败', review: '待核对', conflict: '与云端冲突' }
 
+  /* 操作的中文名（从 js/sync.js 搬来：只有这个面板要展示，不占首屏预算） */
+  const LABEL = {
+    addTransaction: '新增账目', updateTransaction: '修改账目', deleteTransaction: '删除账目',
+    restoreTransaction: '恢复账目', purgeTransaction: '彻底删除账目',
+    addAccount: '新增账户', updateAccount: '修改账户', deleteAccount: '删除账户',
+    addCategory: '新增分类', deleteCategory: '删除分类',
+    addBook: '新增账本', renameBook: '重命名账本', deleteBook: '删除账本',
+    setBudget: '设置预算', addGoal: '新增目标', updateGoal: '修改目标', deleteGoal: '删除目标', goalDeposit: '目标存入',
+    addRecurring: '新增周期规则', updateRecurring: '修改周期规则', deleteRecurring: '删除周期规则',
+    addTemplate: '新增模板', updateTemplate: '修改模板', deleteTemplate: '删除模板',
+    addAttachments: '添加凭证', removeAttachment: '删除凭证',
+  }
+
+  /* ---------------- 旧版无主队列 ----------------
+     v1.7.0 及以前把队列存在全局键里，没有所属账号。这些条目可能是任何账号
+     （甚至已登出的账号）留下的，绝不自动认领 —— 只保留、只展示，
+     由用户核对后显式「认领到当前数据源」或丢弃。 */
+  const LEGACY_OUT = 'ledger10_outbox'
+  function readLegacy() {
+    try { const v = JSON.parse(localStorage.getItem(LEGACY_OUT) || '[]'); return Array.isArray(v) ? v : [] } catch (e) { return [] }
+  }
+  function writeLegacy(list) {
+    try { localStorage.setItem(LEGACY_OUT, JSON.stringify(list || [])) } catch (e) { /* 忽略 */ }
+  }
+  function legacyCount() { return readLegacy().length }
+  function clearLegacy() { try { localStorage.removeItem(LEGACY_OUT) } catch (e) { /* 忽略 */ } }
+  function adoptLegacy() {
+    const S = Sync()
+    const own = S.owner()
+    /* 旧队列里存的是「登录状态下没传上去的写操作」，只能由登录账号认领：
+       在游客账本里认领只会把它们放进 guest 桶，之后既重试不了、登录后又看不见，
+       等于把用户的数据悄悄弄丢。所以这里明确拒绝，并告诉用户先登录。 */
+    if (!own || own === 'guest') return { error: '请先登录账号再认领：旧队列里是登录状态下的待上传操作' }
+    const old = readLegacy()
+    if (!old.length) return { ok: true, moved: 0 }
+    const list = S.outbox(own)
+    if (list.length + old.length > S.OUT_MAX) return { error: '当前账号的待上传队列空间不足，请先处理已有条目' }
+    for (const it of old) {
+      list.push({
+        id: S.newId(), opId: S.newId(), owner: own, method: it.method, args: it.args || [],
+        at: it.at || new Date().toISOString(), tries: 0, state: 'review',
+        msg: '来自旧版本队列（无账号标记），请核对后再逐条重试',
+      })
+    }
+    if (!S.saveOutbox(own, list)) return { error: '本机存储写入失败，未认领' }
+    clearLegacy()
+    return { ok: true, moved: old.length }
+  }
+
+  /* ---------------- 状态检查 ----------------
+     从 js/sync.js 搬来：只有这个面板用得上，不该占首屏那 155KB 的 gzip 预算。 */
+  async function inspect() {
+    const S = Sync()
+    const DB = window.DB
+    const mode = DB && DB.mode === 'cloud' ? 'cloud' : 'guest'
+    let on = true
+    try { on = navigator.onLine !== false } catch (e) { /* 忽略 */ }
+    const out = {
+      mode: mode, owner: S.owner(), online: on,
+      outbox: S.outboxCount(), at: new Date().toISOString(),
+      legacy: legacyCount(), lastError: (S.lastError && S.lastError()) || '',
+    }
+    /* 口径要和云端一致：云端 count 含软删除行，本机这里也要含，否则「多/少 N 笔」全是假的 */
+    try { out.localTxns = (await DB.listTransactions({ limit: 1, ignoreBook: true, includeDeleted: 'all' })).total || 0 } catch (e) { out.localTxns = -1 }
+    out.accounts = (DB.allAccounts ? DB.allAccounts().length : 0)
+    out.books = (DB.books ? DB.books().length : 0)
+
+    if (mode === 'cloud') {
+      try {
+        const db = window.Cloud.cloud.database
+        const cnt = await db.from('transactions').select('id', { count: 'exact' }).limit(1)
+        out.cloudTxns = cnt.count || 0
+        const last = await db.from('transactions').select('updated_at').order('updated_at', { ascending: false }).limit(1)
+        out.cloudAt = (last.data && last.data[0] && last.data[0].updated_at) || ''
+      } catch (e) { out.cloudError = (e && e.message) || '读取云端失败' }
+      const m = S.mark()
+      out.lastPullAt = m.cloudAt || ''
+      out.localAt = m.localAt || ''
+      out.behind = !!(out.cloudAt && out.lastPullAt && out.cloudAt > out.lastPullAt)
+      out.diff = (out.cloudTxns != null && out.localTxns >= 0) ? (out.cloudTxns - out.localTxns) : null
+    }
+    return out
+  }
+
   /* ---------------- 界面 ---------------- */
   async function open() {
     const U2 = window.UI
@@ -68,7 +152,7 @@ window.SyncSheet = (function () {
     /* 上一次自动对齐失败：必须显式告诉用户，不能只在后台静默失败 */
     if (st.lastError) {
       warn += '<div class="card" style="border-left:3px solid var(--expense)"><div class="small"><b>上次同步未成功</b><br>' +
-        esc(st.lastError) + '<br><span class="muted">同步结果可能尚未确认。请检查网络和云端数据，并核对下方待上传操作后再重试。</span></div></div>'
+        esc(st.lastError) + '<br><span class="muted">云端数据没有被改动，本机数据也没有丢。检查网络后点下方「以云端为准」重试。</span></div></div>'
     }
     if (st.mode === 'cloud') {
       if (st.cloudError) warn += '<div class="card" style="border-left:3px solid var(--expense)"><div class="small">读取云端失败：' + esc(st.cloudError) + '</div></div>'
@@ -86,7 +170,7 @@ window.SyncSheet = (function () {
           '<div class="small muted">只属于当前数据源（' + esc(st.mode === 'cloud' ? '本账号' : '游客账本') + '）；重试前请先确认这些操作确实没生效</div></div>' +
           '<button class="btn sm" id="syRetryAll">全部重试</button></div>' +
           q.map(x => '<div class="list-item">' +
-            '<div class="grow"><div>' + esc(Sync().LABEL[x.method] || x.method) +
+            '<div class="grow"><div>' + esc(LABEL[x.method] || x.method) +
             ' <span class="tiny muted">' + esc(STATE_LABEL[x.state] || '待上传') + (x.tries ? ' · 已试 ' + x.tries + ' 次' : '') + '</span></div>' +
             '<div class="small muted">' + when(x.at) + ' · ' + esc(x.msg || '网络异常') + '</div></div>' +
             '<button class="btn sm line" data-syretry="' + esc(x.id) + '">重试</button>' +
@@ -97,15 +181,11 @@ window.SyncSheet = (function () {
 
     /* ---- 冲突：不静默覆盖，也不参与批量重试，必须由人决定 ---- */
     const nConflict = q.filter(x => x.state === 'conflict').length
-    const goalConflict = q.some(x => x.state === 'conflict' && x.method === 'goalDeposit')
-    const transactionConflict = q.some(x => x.state === 'conflict' && x.method === 'updateTransaction')
     const conflictCard = nConflict
       ? '<div class="card" style="border-left:3px solid var(--expense)">' +
           '<div class="small"><b>' + nConflict + ' 条修改与云端冲突</b><br>' +
-          '这些操作读取的版本或余额已发生变化，应用<b>没有继续重放</b>，' +
-          '也不会在「全部重试」里重放。' +
-          (transactionConflict ? '<br>账目修改请回到明细列表核对后重新编辑，发生冲突时会弹出两版对比。' : '') + '</div>' +
-          (goalConflict ? '<div class="small" style="margin-top:8px">目标存入 / 取出可能已经生效。请先刷新核对目标余额，确认已生效后丢弃对应的待上传记录，避免重复操作。</div>' : '') +
+          '这些记录在你编辑期间被另一台设备改过。为避免覆盖别人的修改，应用<b>没有自动写入</b>，' +
+          '也不会在「全部重试」里重放。<br>请回到账目列表，重新打开这几笔并保存 —— 会弹出两版对比让你选。</div>' +
         '</div>'
       : ''
 
@@ -141,7 +221,7 @@ window.SyncSheet = (function () {
       '登录后是「在线优先」：每次记账直接写到云端，正常情况下不会出现两台设备各写各的。' +
       '回到前台 / 恢复联网时，应用会<b>自动对齐云端</b>（约每 45 秒检查一次），' +
       '账户、分类、预算、账本的改动同样会被发现，多台设备之间不需要手动刷新。' +
-      '写入失败时，请查看下面的「待上传」及操作结果；队列保存在这台设备，清除浏览器数据可能丢失。' +
+      '断网时写入会失败，失败的操作会收进下面的「待上传」，不会静悄悄丢掉。' +
       '</div>' +
       /* 风险提示：同步依赖平台后端，停服即取不回 —— 提审口径与用户告知共用同一段文案 */
       '<div class="card" style="border-left:3px solid var(--warn,#d98600)">' +
@@ -155,8 +235,8 @@ window.SyncSheet = (function () {
       '<div class="small"><b>换了设备 / 换了链接，数据怎么回来？</b><br>' +
       '1. 在新设备打开应用 → 「我的」<br>' +
       '2. 用同一个手机号 / 邮箱登录<br>' +
-      '3. 稍等几秒，检查已同步的账目<br>' +
-      '<span class="muted">换机或清除浏览器数据前，请先确认旧设备没有待上传操作并核对云端；本机报销进度等本地数据不会自动同步。</span>' +
+      '3. 稍等几秒，应用会自动从云端拉取全部账目<br>' +
+      '<span class="muted">数据绑的是你的账号，不是某一条链接 —— 我重新发布后地址会变，登录同一账号照样能看到数据。</span>' +
       '</div></div>' + banner +
       '<div class="card" style="padding:0">' + rows.map(r =>
         '<div class="list-item"><div class="grow">' + r[0] + '</div><div class="small">' + r[1] + '</div></div>').join('') + '</div>' +
@@ -167,6 +247,8 @@ window.SyncSheet = (function () {
           : '<button class="btn grow" id="syPull" disabled>以云端为准（需登录）</button>') +
       '</div>' +
       '<button class="btn line block" id="sySnap" style="margin-top:8px">以本机为准（导出本机快照）</button>' +
+      '<button class="btn line block" id="syDiag" style="margin-top:8px">复制诊断信息</button>' +
+      '<button class="btn line block" id="syIntegrity" style="margin-top:8px">数据体检（孤儿行 · 幂等残留 · 恢复演练）</button>' +
       '<div class="small muted" style="margin-top:8px">' +
       '冲突策略：修改账目时会带上「读取时的版本号」做校验。若这条在你编辑期间被另一台设备改过，' +
       '保存会被拦下并弹出两版对比，由你决定保留哪一版 —— <b>不会静默覆盖</b>。' +
@@ -193,6 +275,23 @@ window.SyncSheet = (function () {
       /* 只有真的成功才说成功；失败要把原因原样说出来 */
       if (r && r.ok) window.UI.toast('已按云端数据刷新')
       else window.UI.toast('刷新失败：' + ((r && (r.error || r.skipped)) || '未知原因'))
+    })
+
+    /* 数据体检：只读扫描本机库，问题清单 + 恢复演练（懒加载 integrity.js） */
+    const itg = document.getElementById('syIntegrity')
+    if (itg) itg.addEventListener('click', async () => {
+      const m = await window.Lazy.need('integrity')
+      if (!m) { window.UI.toast('体检模块没加载成功，请刷新后重试'); return }
+      m.open()
+    })
+
+    /* 出问题时要能把现场带走：版本 / 环境 / 模式 / 待上传条数 / 最近一次同步错误 */
+    const diag = document.getElementById('syDiag')
+    if (diag) diag.addEventListener('click', async () => {
+      const m = await window.Lazy.need('errmap')
+      if (!m) { window.UI.toast('诊断模块没加载成功，请刷新后重试'); return }
+      const ok = await m.copy()
+      window.UI.toast(ok ? '诊断信息已复制，可粘贴给客服' : '复制失败，请手动截图这个页面')
     })
 
     const snap = document.getElementById('sySnap')
@@ -226,15 +325,15 @@ window.SyncSheet = (function () {
     /* 旧版队列：认领 / 丢弃都要用户显式点，且认领后仍需逐条核对 */
     const ad = document.getElementById('syAdopt')
     if (ad) ad.addEventListener('click', async () => {
-      const r = Sync().adoptLegacy()
+      const r = adoptLegacy()
       await open()
       window.UI.toast(r.error ? r.error
         : ('已认领 ' + r.moved + ' 条，标记为「待核对」——请逐条确认后再重试，避免重复记账'))
     })
     const dl = document.getElementById('syDropLegacy')
     if (dl) dl.addEventListener('click', async () => {
-      if (!(await confirmSheet({ title: '丢弃遗留记录', danger: true, okText: '丢弃', body: '确定丢弃全部旧版本遗留的待上传记录？这些操作将不会被上传。' }))) return
-      Sync().clearLegacy()
+      if (!await window.UI.confirm('确定丢弃全部旧版本遗留的待上传记录？这些操作将不会被上传。')) return
+      clearLegacy()
       await open()
       window.UI.toast('已丢弃旧版遗留记录')
     })
@@ -242,7 +341,7 @@ window.SyncSheet = (function () {
     /* 清理本机游客数据：唯一会真正删数据的入口，二次确认 */
     const cg = document.getElementById('syCleanGuest')
     if (cg) cg.addEventListener('click', async () => {
-      if (!(await confirmSheet({ title: '清理本机游客数据', danger: true, okText: '永久删除', body: '清理后本机游客数据将永久删除（云端副本不受影响）。确定继续？' }))) return
+      if (!await window.UI.confirm('清理后本机游客数据将永久删除（云端副本不受影响）。确定继续？')) return
       try {
         const M = await window.Lazy.need('migrate')
         await M.cleanGuestData()
@@ -256,7 +355,7 @@ window.SyncSheet = (function () {
      两端同时改同一条账目时，保存会被 updated_at 乐观锁拦下（见 js/store.js）。
      绝不静默覆盖：把两版摆出来让用户选。放在本模块是因为它只在冲突时用得上，
      不占首屏那 155KB 的 gzip 预算。 */
-  function showConflict(err, id, payload, options) {
+  function showConflict(err, id, payload) {
     const U2 = window.UI
     const S = window.DB
     if (!U2 || !U2.openSheet) return
@@ -273,18 +372,13 @@ window.SyncSheet = (function () {
       '<p class="small">为避免覆盖掉你在另一台设备上的修改，这次保存被拦下了。请选择保留哪一版：</p>' +
       '<div class="card"><b>你的这一版（尚未保存）</b>' + mine + '</div>' +
       '<div class="card"><b>云端当前的版本</b>' + theirs + '</div>' +
-      (options && options.pendingAttachmentNotice ? '<p class="small">' + esc(options.pendingAttachmentNotice) + '</p>' : '') +
       '<button class="btn block" id="cfKeep">用我的版本覆盖云端</button>' +
       '<button class="btn line block" id="cfDrop" style="margin-top:8px">放弃我的修改，用云端版本</button>')
     document.getElementById('cfKeep').addEventListener('click', async () => {
       try {
         /* 不带版本号 = 强制写入；用户已明确选择覆盖 */
         await S.updateTransaction(id, payload)
-        U2.closeSheet(); window.App.refresh()
-        if (options && options.pendingAttachmentNotice) {
-          U2.openSheet('<div class="sheet-head"><b class="sheet-title">账目已保存</b><button class="btn sm line" id="cfNoticeClose">关闭</button></div><p>' + esc(options.pendingAttachmentNotice) + '</p>')
-          document.getElementById('cfNoticeClose').addEventListener('click', () => U2.closeSheet())
-        } else U2.toast('已用你的版本覆盖云端')
+        U2.closeSheet(); window.App.refresh(); U2.toast('已用你的版本覆盖云端')
       } catch (e) { U2.toast('覆盖失败：' + ((e && e.message) || '请重试')) }
     })
     document.getElementById('cfDrop').addEventListener('click', async () => {
@@ -294,7 +388,8 @@ window.SyncSheet = (function () {
     })
   }
 
-  return { open: open, showConflict: showConflict }
+  return {
+    open: open, inspect: inspect, showConflict: showConflict,
+    LABEL: LABEL, legacyCount: legacyCount, adoptLegacy: adoptLegacy, clearLegacy: clearLegacy,
+  }
 })()
-
-

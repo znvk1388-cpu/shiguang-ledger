@@ -1,6 +1,7 @@
 /* AI 智能记账：单笔 / 多笔识别 → 本地逐项校验 → 人工复核 → 编辑器确认或批量记入。
    保持懒加载与 Cloud.chat 接口；本模块不把 json_object 当成 schema 保证，
-   多笔也只在「账户 + 分类 + 金额」都齐时才批量写库，缺一项就交给用户。
+   多笔也只在「账户 + 分类 + 金额」都齐时才批量写库，缺一项就交给用户；
+   批量记入的账目同时登记进「待确认」队列（review.js），与 CSV 导入共用同一套复核闭环。
    提示词为本项目原创。复核交互参考 Actual Budget / ezBookkeeping 的公开文档，未复制其源码。 */
 window.AI = (function () {
   const F = window.Fmt
@@ -44,6 +45,7 @@ window.AI = (function () {
     '   没有日期用【今天】，没有时间用【现在】并在 review 提醒；算不出确切日期（如「上个月」）则填 null。',
     '6. category：仅从交易类型对应的可选分类中逐字复制。二级分类用列表中的“一级/二级”完整路径。',
     '   无匹配填 null，不杜撰“其他”；transfer 的 category 必须 null。',
+    '   为什么必须逐字复制：分类名单是报表统计的统一口径，写了名单外的名字，这笔账在统计和搜索里就对不上号。',
     '7. account/to_account：仅当原文明确指向可选账户且唯一时，逐字复制账户名，否则填 null。',
     '   不能默认现金、微信或列表第一项。transfer 的 account 为转出，to_account 为转入且应不同；其他类型 to_account=null。',
     '8. note：简短商家/事由，20 字以内，不添加原文没有的商家或事实。tags 为 0-3 个字符串标签，不含对象。',
@@ -102,6 +104,7 @@ window.AI = (function () {
     '',
     '【标准输出样例】展示完整格式；<尖括号> 是可替换占位，输出时换成按本次上下文算出的真实值，尖括号本身不得出现。',
     '例1，输入「昨天微信支付打车38元」→ {"status":"single","type":"expense","amount":38,"currency":"CNY","date":"<昨天的 YYYY-MM-DD>","time":null,"category":"<白名单中交通类分类路径，无匹配填 null>","account":"<白名单中的微信账户名>","to_account":null,"note":"打车","tags":["交通"],"confidence":0.92,"reason":"金额←打车38元；日期←今天减1天；账户←微信","is_refund":false,"review":[],"items":[]}',
+    '例1 的 tags 只是示范 tags 字段的写法，不是「打车必须打标签」：标签只在原文明确提及时才加，没有就不加，不是每笔必填。',
     '例2，输入「从招行卡转了2000到余额宝」→ {"status":"single","type":"transfer","amount":2000,"currency":"CNY","date":"<今天的 YYYY-MM-DD>","time":null,"category":null,"account":"<白名单中的招行账户名>","to_account":"<白名单中的余额宝账户名>","note":"转入余额宝","tags":[],"confidence":0.9,"reason":"账户←招行卡转余额宝；金额←2000；日期←原文无，用今天","is_refund":false,"review":[],"items":[]}',
     '例3，输入「退款到账50元」→ {"status":"unclear","type":null,"amount":null,"currency":null,"date":null,"time":null,"category":null,"account":null,"to_account":null,"note":"退款","tags":[],"confidence":null,"reason":"金额←退款到账50元；方向←退款需核对原账；账户←原文无","is_refund":true,"review":["确认这是退款还是新收入，再决定如何处理"],"items":[]}',
     '例4，输入「中午吃了碗面」→ {"status":"single","type":"expense","amount":null,"currency":null,"date":"<今天的 YYYY-MM-DD>","time":"12:00","category":"<白名单中餐饮类分类路径，无匹配填 null>","account":null,"to_account":null,"note":"吃面","tags":[],"confidence":0.35,"reason":"金额←原文未提；日期←原文无，用今天；账户←原文无","is_refund":false,"review":["原文没有金额，请补上实付金额","未提支付账户，请选择"],"items":[]}',
@@ -253,29 +256,6 @@ window.AI = (function () {
   }
   function addIssue(list, msg) { if (list.indexOf(msg) < 0) list.push(msg) }
 
-  /* 复核计数和真正写库共用这组校验；写库前重新读取账户与分类，
-     不能把模型的 warning 或先前的白名单匹配当成可保存的保证。 */
-  function batchItemIssues(it) {
-    const issues = []
-    if (!plainObject(it)) return ['条目格式无效']
-    if (it.type !== 'expense' && it.type !== 'income') issues.push('交易方向无效，请单独记录')
-    if (normAmount(it.amount) === null) issues.push('金额无效，请填写实际金额')
-    const acc = accounts().find(a => a.id === it.accountId)
-    const cat = categories().find(c => c.id === it.categoryId && c.kind === it.type)
-    if (!acc) issues.push('账户未明确或已失效，请选择')
-    if (!cat) issues.push('分类未匹配或已失效，请选择')
-    if (it.currency != null && (typeof it.currency !== 'string' ||
-        !/^[A-Z]{3}$/.test(it.currency) ||
-        (Array.isArray(F.CURRENCIES) && !F.CURRENCIES.some(c => c.code === it.currency)))) {
-      issues.push('币种无效，请核对')
-    } else if (it.currency && acc && it.currency !== (acc.currency || 'CNY')) {
-      issues.push('币种与账户不符，请核对；系统不会换算记账金额')
-    }
-    if (!normDate(it.date, null)) issues.push('日期无效，请核对')
-    if (!normTime(it.time, null)) issues.push('时间无效，请核对')
-    return issues
-  }
-
   /* 逐条校验多笔明细：某一条不合格只丢这一条并写进 review，不牵连其他条。
      账户与分类都缺的条目不静默写库 —— 由 UI 标红让用户补齐或单独去编辑。 */
   function validateItems(list, reference) {
@@ -292,27 +272,28 @@ window.AI = (function () {
       if (type === 'transfer') { dropped.push(no + '是本人转账，请单独记录'); return }
       const amount = normAmount(it.amount)
       if (amount === null) { dropped.push(no + '缺金额'); return }
-      const currency = it.currency == null ? null : it.currency
+      const currency = typeof it.currency === 'string' && /^[A-Z]{3}$/.test(it.currency) &&
+        (!Array.isArray(F.CURRENCIES) || F.CURRENCIES.some(c => c.code === it.currency)) ? it.currency : null
       const cat = uniqueCategory(it.category, type)
       const acc = uniqueAccount(it.account)
-      const row = {
+      const issues = []
+      if (!cat) issues.push('分类未匹配，请选择')
+      if (!acc) issues.push('账户未明确，请选择')
+      if (currency && acc && currency !== (acc.currency || 'CNY')) issues.push('币种与账户不符，请核对')
+      rows.push({
         type,
         amount,
         currency,
-        date: it.date == null ? F.dstr(now) : normDate(it.date, null),
-        time: it.time == null ? (F.pad2(now.getHours()) + ':' + F.pad2(now.getMinutes())) : normTime(it.time, null),
+        date: normDate(it.date, null) || F.dstr(now),
+        time: normTime(it.time, null) || (F.pad2(now.getHours()) + ':' + F.pad2(now.getMinutes())),
         category: cat ? categoryName(cat) : null,
         categoryId: cat ? cat.id : null,
         account: acc ? acc.name : null,
         accountId: acc ? acc.id : null,
         note: typeof it.note === 'string' ? it.note.slice(0, 60) : '',
         tags: Array.isArray(it.tags) ? it.tags.filter(t => typeof t === 'string' && t.trim()).slice(0, 3) : [],
-      }
-      row.issues = batchItemIssues(row)
-      if (it.date == null) addIssue(row.issues, '日期未识别，暂用本次识别当天，请核对')
-      if (it.time == null) addIssue(row.issues, '时间未识别，暂用本次识别时间，请核对')
-      if (currency === null) addIssue(row.issues, '币种未明确，按所选账户币种记录，请核对')
-      rows.push(row)
+        issues,
+      })
     })
     if (!rows.length) {
       return { error: '识别到的 ' + src.length + ' 笔都无法确认（' + dropped.join('、') + '），请拆开或补上金额后重试' }
@@ -325,8 +306,8 @@ window.AI = (function () {
     if (v.error) return { error: v.error }
     const review = raw.review.slice()
     if (v.dropped.length) addIssue(review, '有 ' + v.dropped.length + ' 笔无法确认已跳过：' + v.dropped.join('、'))
-    const need = v.rows.filter(r => batchItemIssues(r).length).length
-    if (need) addIssue(review, '其中 ' + need + ' 笔未通过账户、分类、金额、日期或币种校验，请补齐后单独记录')
+    const need = v.rows.filter(r => !r.accountId || !r.categoryId).length
+    if (need) addIssue(review, '其中 ' + need + ' 笔缺账户或分类，补齐后才能记入')
     if (raw.confidence === null || raw.confidence < 0.85) addIssue(review, 'AI 自评把握不足，请逐笔核对')
     return {
       data: {
@@ -347,12 +328,9 @@ window.AI = (function () {
     /* 兼容没按新契约输出 items 的模型：默认空数组，而不是让整笔识别失败。
        单笔本来就不该有 items，缺省成 [] 与语义一致。 */
     if (raw.items == null) raw = Object.assign({}, raw, { items: [] })
-    /* 契约字段齐全即可；模型额外多输出的键摘除，不再让整笔识别失败
-       （不同模型可能附加字段，16 键「恰好相等」的强校验太脆） */
+    /* 必需字段必须齐，但允许多余键：模型偶尔会多给一个 "explanation" 之类的字段，
+       以前直接判整笔失败，代价太大（用户得重说一遍）。多余键忽略即可。 */
     if (FIELDS.some(k => !Object.prototype.hasOwnProperty.call(raw, k))) return fail()
-    const clean = {}
-    FIELDS.forEach(k => { clean[k] = raw[k] })
-    raw = clean
     if (['single', 'multiple', 'unclear'].indexOf(raw.status) < 0 ||
         typeof raw.is_refund !== 'boolean') return fail()
     for (const key of ['currency', 'date', 'time', 'category', 'account', 'to_account']) {
@@ -424,35 +402,20 @@ window.AI = (function () {
     return { data }
   }
 
-  /* 客户端每日配额：防脚本失控连环调用（服务端限额之外的一道保险丝） */
-  const AI_QUOTA_KEY = 'ledger10_aiquota'
-  const AI_QUOTA_MAX = 200
-  function aiQuotaLeft() {
-    try {
-      const v = JSON.parse(localStorage.getItem(AI_QUOTA_KEY) || 'null')
-      const today = F.dstr(new Date())
-      if (!v || v.date !== today) return AI_QUOTA_MAX
-      return Math.max(0, AI_QUOTA_MAX - (Number(v.count) || 0))
-    } catch (e) { return AI_QUOTA_MAX }
-  }
-  function aiQuotaConsume() {
-    try {
-      const today = F.dstr(new Date())
-      const v = JSON.parse(localStorage.getItem(AI_QUOTA_KEY) || 'null')
-      const count = (v && v.date === today ? (Number(v.count) || 0) : 0) + 1
-      localStorage.setItem(AI_QUOTA_KEY, JSON.stringify({ date: today, count: count }))
-      return AI_QUOTA_MAX - count
-    } catch (e) { return AI_QUOTA_MAX }
-  }
-
   async function aiParse(text, imageDataUrl) {
     if (!window.Cloud || typeof window.Cloud.chat !== 'function') return { error: '云服务离线，AI 记账需要联网后使用' }
-    if (aiQuotaLeft() <= 0) return { error: '今天的识别次数已达上限（' + AI_QUOTA_MAX + ' 次），明天再试或手动记账' }
+    /* 每日配额 + 失败退避：本机先把关，别把公开端点刷穿（服务端限流才是最终兜底） */
+    if (window.AIQ) {
+      const bad = window.AIQ.before()
+      if (bad) return { error: bad }
+    }
     const userText = typeof text === 'string' ? text.trim() : ''
     if (!userText && !imageDataUrl) return { error: '请描述一笔账目，或上传一张票据' }
     const now = new Date()
     /* JSON 编码保留内容边界；<input_data> 标签标出数据范围；分隔符不是安全保证，
-       本地逐项校验与人工确认仍不可省略。`<` 转义防备注文本伪造结束标记。 */
+       本地逐项校验与人工确认仍不可省略。
+       JSON.stringify 不转义 <，备注里写一个 </input_data> 就能提前闭合数据区，
+       所以序列化后把 < 换成 \u003c（JSON 语义等价）。 */
     const wrapped = buildContext(now) + '\n\n【待识别数据 JSON】\n<input_data>\n' +
       JSON.stringify({ text: userText || '识别这张图片中的一笔实际交易', has_image: !!imageDataUrl }).replace(/</g, '\\u003c') +
       '\n</input_data>\n' +
@@ -467,13 +430,11 @@ window.AI = (function () {
       ], { needVision: !!imageDataUrl, json: true, temperature: 0 })
       /* 低温度减少随机性，但不保证相同输入完全一致或结果正确。 */
       const parsed = extractJson(out)
+      if (window.AIQ) window.AIQ.after(!!parsed)
       if (!parsed) return { error: 'AI 未返回完整的单个 JSON 对象，请重试或手动记账' }
-      aiQuotaConsume()
       return validateResult(parsed, now)
     } catch (e) {
-      const m = String((e && (e.message || e)) || '')
-      if (/429|rate|limit|quota/i.test(m)) return { error: 'AI 服务繁忙或已达限额，请稍后再试' }
-      if (/timeout|timed out|aborted/i.test(m)) return { error: 'AI 识别超时，请重试一次' }
+      if (window.AIQ) window.AIQ.after(false)
       return { error: 'AI 调用失败，请检查网络后重试；也可直接手动记账' }
     }
   }
@@ -483,26 +444,17 @@ window.AI = (function () {
     const value = plainObject(parsed) ? parsed : {}
     const kind = TYPES.indexOf(value.type) >= 0 ? value.type : null
     const cat = uniqueCategory(value.category, kind)
-    let acc = uniqueAccount(value.account)
+    const acc = uniqueAccount(value.account)
     let toAcc = kind === 'transfer' ? uniqueAccount(value.to_account) : null
     if (acc && toAcc && acc.id === toAcc.id) toAcc = null
     const now = new Date()
-    let amt = normAmount(value.amount)
-    const review = Array.isArray(value.review) ? value.review.filter(x => typeof x === 'string').slice() : []
-    if (acc && value.currency && value.currency !== (acc.currency || 'CNY')) {
-      acc = null; amt = null
-      addIssue(review, '账单币种与账户不同，已留空金额和账户；请手动核对，系统未换算')
-    }
-    if (acc && toAcc && (acc.currency || 'CNY') !== (toAcc.currency || 'CNY')) {
-      toAcc = null; amt = null
-      addIssue(review, '跨币种转账需手动核对两边金额，已留空金额和转入账户')
-    }
+    const amt = normAmount(value.amount)
     const tags = Array.isArray(value.tags) ? value.tags.filter(t => typeof t === 'string' && t.trim()).slice(0, 3) : []
     return {
       aiReview: true,
       aiCurrency: typeof value.currency === 'string' && /^[A-Z]{3}$/.test(value.currency) &&
         (!Array.isArray(F.CURRENCIES) || F.CURRENCIES.some(c => c.code === value.currency)) ? value.currency : null,
-      aiReviewIssues: review,
+      aiReviewIssues: Array.isArray(value.review) ? value.review.filter(x => typeof x === 'string').slice() : [],
       type: kind, amount: amt === null ? '' : String(amt),
       categoryId: cat ? cat.id : null, accountId: acc ? acc.id : null,
       toAccountId: toAcc ? toAcc.id : null,
@@ -520,11 +472,13 @@ window.AI = (function () {
   function mapItemsToRows(items) {
     const rows = [], blocked = []
     ;(Array.isArray(items) ? items : []).forEach(it => {
-      if (batchItemIssues(it).length) { if (it) blocked.push(it); return }
+      if (!it || !it.accountId || !it.categoryId || !(it.amount > 0) ||
+          (Array.isArray(it.issues) && it.issues.length > 0) ||
+          TYPES.indexOf(it.type) < 0 || it.type === 'transfer') { if (it) blocked.push(it); return }
       rows.push({
         txn_type: it.type,
-        amount: normAmount(it.amount),
-        occurred_at: F.iso(F.parseInput(normDate(it.date, null) + 'T' + normTime(it.time, null))),
+        amount: it.amount,
+        occurred_at: F.iso(F.parseInput(it.date + 'T' + (it.time || '00:00'))),
         account_id: it.accountId,
         to_account_id: null,
         category_id: it.categoryId,
@@ -542,9 +496,9 @@ window.AI = (function () {
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">AI 智能记账</span><button id="aiClose" class="btn sm line">关闭</button></div>' +
       '<div class="small muted" style="margin-bottom:10px">说一句话或上传一张小票，识别后先核对。' +
-      '一笔账核对后进编辑器确认；多笔会逐条列出来，账户和分类齐了可以一次记入。' +
+      '一笔账核对后进编辑器确认；多笔会逐条列出来，账户和分类齐了可以一次记入，记入后先进「待确认」队列过一眼。' +
       '例如：“昨天微信支付打车 38 元”或“午饭 25，打车 38”。</div>' +
-      '<div class="field"><label for="aiText">一笔账目</label><textarea id="aiText" class="textarea" placeholder="昨天微信支付打车 38 元" rows="3"></textarea></div>' +
+      '<div class="field"><label for="aiText">账目描述（支持多笔）</label><textarea id="aiText" class="textarea" placeholder="昨天微信支付打车 38 元" rows="3"></textarea></div>' +
       '<div class="field"><label>或上传小票 / 截图（可选）</label><div class="img-grid" id="aiImgGrid">' +
       '<button class="img-add" id="aiPick" aria-label="选择票据图片">＋</button></div>' +
       '<input type="file" id="aiFile" accept="image/*" class="hidden"></div>' +
@@ -656,49 +610,82 @@ window.AI = (function () {
     function showMultiReview(data) {
       const escape = value => F.escapeHtml(value == null ? '' : value)
       const rows = data.items || []
-      const ready = rows.filter(r => !batchItemIssues(r).length)
+      const ready = rows.filter(r => mapItemsToRows([r]).rows.length)
       const listHtml = rows.map((r, i) => {
-        const currentIssues = batchItemIssues(r)
-        const issues = Array.from(new Set((r.issues || []).concat(currentIssues)))
-        const acc = accounts().find(a => a.id === r.accountId)
-        const currency = typeof r.currency === 'string' ? r.currency : (acc && acc.currency || 'CNY')
+        const bad = !mapItemsToRows([r]).rows.length
         return '<div style="padding:8px 0;border-bottom:1px solid var(--line)">' +
           '<div class="small"><b>' + escape(r.note || ('第' + (i + 1) + '笔')) + '</b>' +
-          '<span class="muted"> · ' + (r.type === 'income' ? '收入' : '支出') + ' ' + escape(currency) + ' ' + escape(String(r.amount)) + '</span></div>' +
+          '<span class="muted"> · ' + (r.type === 'income' ? '收入' : '支出') + ' ¥' + escape(String(r.amount)) + '</span></div>' +
           '<div class="tiny muted">' + escape(r.category || '未匹配分类') + ' · ' + escape(r.account || '未匹配账户') +
           ' · ' + escape(r.date) + '</div>' +
-          (issues.length ? '<div class="tiny ' + (currentIssues.length ? 'err' : 'muted') + '">' + escape(issues.join('；')) + '</div>' : '') +
+          (bad ? '<div class="tiny err">' + escape(r.issues.join('；') || '需补齐') + '</div>' +
+            '<div class="field"><label for="aiAccount' + i + '">支付账户</label><select class="select" id="aiAccount' + i + '" data-ai-account="' + i + '"><option value="">请选择账户</option>' +
+            accounts().filter(a => !r.currency || (a.currency || 'CNY') === r.currency).map(a => '<option value="' + escape(a.name) + '"' + (a.id === r.accountId ? ' selected' : '') + '>' + escape(a.name) + '</option>').join('') + '</select></div>' +
+            '<div class="field"><label for="aiCategory' + i + '">分类</label><select class="select" id="aiCategory' + i + '" data-ai-category="' + i + '"><option value="">请选择分类</option>' +
+            categories().filter(c => c.kind === r.type).map(c => '<option value="' + escape(categoryName(c)) + '"' + (c.id === r.categoryId ? ' selected' : '') + '>' + escape(categoryName(c)) + '</option>').join('') + '</select></div>' : '') +
           '</div>'
       }).join('')
       const issues = data.review.length ? data.review : ['请逐笔核对金额、分类与账户']
       el('aiReview').innerHTML = '<div class="card" style="padding:12px"><b>识别到 ' + rows.length + ' 笔 · 待核对</b>' +
-        '<div class="small muted" style="margin-top:4px">可一次记入 ' + ready.length + ' 笔；未通过校验的请核对后单独记录。</div>' +
+        '<div class="small muted" style="margin-top:4px">可一次记入 ' + ready.length + ' 笔；缺账户或分类的可在下方补齐，再确认记入。</div>' +
         '<div style="margin-top:6px">' + listHtml + '</div>' +
         '<ul class="small" style="padding-left:20px;margin:10px 0">' + issues.map(x => '<li>' + escape(x) + '</li>').join('') + '</ul>' +
         '<button class="btn block" id="aiBatch"' + (ready.length ? '' : ' disabled') + '>确认记入 ' + ready.length + ' 笔</button>' +
         '<button class="btn line block" id="aiBatchCancel" style="margin-top:8px">取消</button>' +
-        '<div class="small muted" style="margin-top:8px">记入后仍可在明细里逐笔修改或删除。</div></div>'
+        '<div class="small muted" style="margin-top:8px">记入后先进「待确认」队列，核完分类仍可在明细里逐笔修改或删除。</div></div>'
+      ;[['data-ai-account', 'account'], ['data-ai-category', 'category']].forEach(([attr, field]) => {
+        sheet.querySelectorAll('[' + attr + ']').forEach(select => select.addEventListener('change', () => {
+          if (!active()) return
+          const index = Number(select.getAttribute(attr))
+          rows[index][field] = select.value || null
+          const checked = validateItems([rows[index]])
+          if (checked.rows && checked.rows[0]) rows[index] = checked.rows[0]
+          else if (checked.items && checked.items[0]) rows[index] = checked.items[0]
+          showMultiReview(data)
+        }))
+      })
       const btn = el('aiBatch')
       if (btn) btn.addEventListener('click', async () => {
         if (!active() || btn.disabled) return
         const mapped = mapItemsToRows(rows)
-        if (rows.some(r => ready.includes(r) !== !batchItemIssues(r).length)) {
-          el('aiErr').textContent = '账户或分类已变化，请重新核对识别结果'
-          showMultiReview(data)
-          return
-        }
-        if (!mapped.rows.length) { el('aiErr').textContent = '没有可记入的条目，请核对账户、分类、金额、日期和币种'; return }
-        btn.disabled = true
+        if (!mapped.rows.length) { el('aiErr').textContent = '没有可记入的条目，请补齐账户和分类'; return }
+        /* Disable this review while writing; retries include only unsaved items. */
+        const controls = Array.from(sheet.querySelectorAll('button, input, textarea, select'))
+        controls.forEach(control => { control.disabled = true })
         btn.textContent = '正在记入…'
-        let done = 0
-        for (const row of mapped.rows) {
-          try { await S.addTransaction(row); done++ } catch (e) { /* 单条失败不中断，最后统一报告 */ }
+        const saved = new Set()
+        const newIds = []
+        for (const item of rows) {
+          if (!active()) break
+          const row = mapItemsToRows([item]).rows[0]
+          if (!row) continue
+          try {
+            const created = await S.addTransaction(row)
+            saved.add(item)
+            if (created && created.id != null) newIds.push(created.id)
+          } catch (e) { /* Keep the failed row for retry. */ }
         }
-        sheetGeneration++
-        U().closeSheet()
-        const failed = mapped.rows.length - done
-        U().toast('已记入 ' + done + ' 笔' + (failed ? '，' + failed + ' 笔写入失败' : ''))
-        try { if (window.App && window.App.refresh) window.App.refresh() } catch (e) { /* 忽略 */ }
+        /* 对齐 CSV 导入路径的复核闭环：批量记入的账目先进「待确认」队列，
+           首页出现入口，用户可以像过卡片流那样把每笔的分类核一遍。
+           名单只存本机 localStorage，登记失败不影响账目本身。 */
+        if (newIds.length && window.Lazy) {
+          try { await window.Lazy.need('review').then(m => m && m.add(newIds)) } catch (e) { /* 忽略 */ }
+        }
+        data.items = rows.filter(item => !saved.has(item))
+        const done = saved.size
+        if (active()) {
+          controls.forEach(control => { control.disabled = false })
+          if (data.items.length) {
+            showMultiReview(data)
+            el('aiErr').textContent = '已记入 ' + done + ' 笔；剩余 ' + data.items.length + ' 笔未入账，请补齐或重试。已成功的不会重复提交。'
+          } else {
+            sheetGeneration++
+            U().closeSheet()
+          }
+        }
+        U().toast('已记入 ' + done + ' 笔' + (data.items.length ? '，剩余 ' + data.items.length + ' 笔未入账' : '') +
+          (newIds.length ? ' · 已放进待确认' : ''))
+        if (window.App && window.App.refresh) Promise.resolve(window.App.refresh()).catch(() => U().toast('账目已保存，请刷新查看'))
       })
       const cancel = el('aiBatchCancel')
       if (cancel) cancel.addEventListener('click', () => { invalidate() })
@@ -741,4 +728,3 @@ window.AI = (function () {
     get SYSTEM() { return AI_SYSTEM },
   }
 })()
-

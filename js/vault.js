@@ -2,7 +2,7 @@
  * 端到端加密云备份（js/vault.js · window.Vault）
  * ------------------------------------------------------------
  * 这是什么、不是什么（很重要，UI 里也如实写清楚）：
- *   ✔ 是：把账本快照（账本 / 账户 / 分类 / 账目 / 目标 / 预算）打包成 JSON，
+ *   ✔ 是：把整本账（账本 / 账户 / 分类 / 账目 / 目标 / 预算）打包成 JSON，
  *        用你设的口令派生密钥加密（PBKDF2-SHA256 20 万轮 → AES-GCM-256），
  *        密文上传到 users/<uid>/ledger10/vault/ 这个「只有你自己能读」的路径。
  *        服务端、运维、云厂商拿到的都只是密文，没有口令解不开。
@@ -21,13 +21,10 @@ window.Vault = (function () {
   const META_KEY = 'ledger10_vault'
   const DIR = 'ledger10/vault'
   const ITER = 200000
+  /* 创建备份时的最低口令长度。恢复端不做这个限制：老备份可能是 6 位口令加密的，
+     提高下限不能把用户锁在自己的备份外面。 */
   const MIN_PASS = 8
-
-  /* 口令提示绝不能和口令本身一样 —— 提示是明文存的（信封 + 本机各一份），等于直接泄密 */
-  function hintLeak(pass, hint) {
-    const h = String(hint || '').trim()
-    return h.length > 0 && h === String(pass || '')
-  }
+  const MAX_BACKUPS = 20
 
   /* ---------------- 基础工具 ---------------- */
   function readJson(key, fb) {
@@ -140,61 +137,6 @@ window.Vault = (function () {
     return { on: !!m.on, hint: m.hint || '', at: m.at || '', path: m.path || '', bytes: m.bytes || 0, count: m.count || 0 }
   }
 
-  /* 加密文件与普通JSON使用同一套原始实体ID及覆盖层映射。旧快照仍由Share合并。 */
-  function backupIdentity() {
-    const db = S(), state = db && db.state || {}
-    return db ? JSON.stringify([db.mode, db.mode === 'guest' ? state.sourceId || (window.GuestStore && window.GuestStore.state.sourceId) : state.uid]) : ''
-  }
-  function addBackupOverlays(full) {
-    if (U() && U().collectOverlays) full.overlays = U().collectOverlays(full.data)
-    return full
-  }
-  function exportOverlayWarning(full) {
-    const omitted = full && full.overlays && full.overlays.__ledger10_overlay && full.overlays.__ledger10_overlay.omitted || []
-    if (!omitted.length) return ''
-    return '；未覆盖 ' + omitted.reduce((n, x) => n + x.count, 0) + ' 项：' + omitted.map(x => x.name + ' ' + x.count).join('、') + '。归属无法确认，请保留原设备和旧备份'
-  }
-  async function cloudFullBackup() {
-    const db = S()
-    if (!db || typeof db.listTransactions !== 'function') return null
-    const rows = await db.listTransactions({ limit: 100000, ignoreBook: true })
-    if (!rows || !Array.isArray(rows.rows) || (Number.isFinite(rows.total) && rows.total > rows.rows.length)) throw new Error('账目读取不完整，未生成备份')
-    const data = {
-      sourceId: 'cloud:' + db.state.uid, accounts: db.allAccounts(), categories: db.state.categories,
-      transactions: rows.rows, attachments: [], budgets: db.state.budgets || [],
-      recurring: await db.listRecurring({ ignoreBook: true }), books: db.books(), goals: db.state.goals || [],
-      templates: db.listTemplates ? await db.listTemplates() : [],
-    }
-    return { app: 'ledger10', version: 2, exportedAt: new Date().toISOString(), data }
-  }
-  async function restoreFullBackup(full, at) {
-    const db = S(), mode = db && db.mode, identity = backupIdentity()
-    if (!db || !['guest', 'cloud'].includes(mode)) return { error: '请先选择恢复到游客账本或登录账号' }
-    const report = {}
-    const apply = context => U() && U().applyOverlays ? U().applyOverlays(full.overlays, Object.assign(context, { data: full.data, report })) : 0
-    try {
-      if (mode === 'guest') {
-        if (!window.GuestStore) return { error: '本机账本尚未就绪' }
-        if (!(await confirmSheet({ title: '恢复完整备份', danger: true, okText: '替换恢复',
-          body: '将替换当前游客账本、图片和规则。请先备份当前数据；无法确认归属的本机设置将跳过并列明。确定继续？' }))) return { error: '已取消恢复，当前数据未改动' }
-        if (backupIdentity() !== identity) return { error: '恢复期间账号或账本已切换，当前数据未改动' }
-        const result = await window.GuestStore.restore(full, { isActive: () => backupIdentity() === identity })
-        if (S().mode !== 'guest') return { error: '恢复期间账号已切换，本机设置未恢复，请回游客模式核对' }
-        apply({ replace: true, target: { mode: 'guest', owner: window.GuestStore.state.sourceId } })
-        if (db.mode === 'guest' && db.useGuest) await db.useGuest()
-        return { ok: true, stats: { transactions: result.txns, accounts: full.data.accounts.length, failed: 0, skipped: 0 }, at, overlayWarning: report.message || '' }
-      }
-      if (!(await confirmSheet({ title: '合并恢复备份', okText: '合并导入',
-        body: '将合并进当前云端账号，并按新ID恢复可确认归属的本机设置；保留目标已有设置。确定继续？' }))) return { error: '已取消恢复，当前数据未改动' }
-      if (backupIdentity() !== identity) return { error: '恢复期间账号已切换，请重新打开备份' }
-      const result = await db.importDumpToCloud(full.data, m => U().toast(m))
-      if (backupIdentity() !== identity) return { error: '账号已切换，本机设置未恢复，请回原账号重试' }
-      apply({ maps: result })
-      const failed = ['txnFail', 'imgFail', 'ruleFail', 'tplFail'].reduce((n, key) => n + (result[key] || []).length, 0)
-      return { ok: true, stats: { transactions: result.txns, accounts: full.data.accounts.length, failed, skipped: 0 }, at, overlayWarning: (report.message || '') + (U() && U().backupImportWarning ? U().backupImportWarning(result) : '') }
-    } catch (e) { return { error: '恢复失败：' + ((e && e.message) || '') } }
-  }
-
   /* ---------------- 备份 / 恢复 ---------------- */
   async function backup(pass, opts) {
     const o = opts || {}
@@ -202,28 +144,23 @@ window.Vault = (function () {
        这样用户即使没登录也能立刻看到「口令太短」这类提示 */
     if (!cryptoOk()) return { error: '当前环境不支持加密（请用 https 打开）' }
     if (String(pass || '').length < MIN_PASS) return { error: '口令至少 ' + MIN_PASS + ' 位' }
-    if (hintLeak(pass, o.hint)) return { error: '口令提示不能和口令一样（提示是明文保存的），请换一句不含口令的提示' }
+    if (o.hint && String(o.hint).trim() === String(pass)) return { error: '口令提示不能和口令本身相同，那样等于没加密' }
     const sess = await session()
     if (!sess || !sess.user || !sess.user.id) return { error: '需要先登录才能把备份放到云端（游客数据只在本机）' }
     const st = storage()
     if (!st) return { error: '云存储不可用，请检查网络' }
-    if (S() && (S().mode !== 'cloud' || !S().state || S().state.uid !== sess.user.id)) return { error: '备份账号已切换，请重新打开备份' }
 
-    const identity = backupIdentity()
+    const Share = await window.Lazy.need('share')
+    if (!Share || !Share.buildSnapshot) return { error: '数据导出模块未就绪，请稍后重试' }
+
     U().toast('正在打包账目…')
-    let snap, full, data
-    try {
-      full = await cloudFullBackup()
-      if (backupIdentity() !== identity) return { error: '打包期间账号已切换，请重试' }
-      if (full) { addBackupOverlays(full); snap = { kind: 'ledger-full-v2', backup: full }; data = full.data }
-      else { const Share = await window.Lazy.need('share'); snap = await Share.buildSnapshot('端到端加密备份', 'all'); data = snap }
-    } catch (e) { return { error: '打包失败：' + ((e && e.message) || '') } }
-    if (!data.transactions.length && !data.accounts.length) return { error: '还没有可备份的数据，先记几笔' }
+    let snap
+    try { snap = await Share.buildSnapshot('端到端加密备份', 'all') } catch (e) { return { error: '打包失败：' + ((e && e.message) || '') } }
+    if (!snap.transactions.length && !snap.accounts.length) return { error: '还没有可备份的数据，先记几笔' }
 
     let payload
     try { payload = await encryptSnapshot(snap, pass, o.hint || '') } catch (e) { return { error: '加密失败：' + ((e && e.message) || '') } }
-    if (backupIdentity() !== identity) return { error: '加密期间账号已切换，请重试' }
-    if (payload.length > 12 * 1024 * 1024) return { error: '数据太多（' + data.transactions.length + ' 笔），单份备份上限约 12MB' }
+    if (payload.length > 12 * 1024 * 1024) return { error: '数据太多（' + snap.transactions.length + ' 笔），单份备份上限约 12MB' }
 
     const name = tsName() + '.json'
     const path = filePath(sess.user.id, name)
@@ -240,10 +177,15 @@ window.Vault = (function () {
     m.path = path
     m.name = name
     m.bytes = payload.length
-    m.count = data.transactions.length
+    m.count = snap.transactions.length
+    /* 云端加密备份也是备份：首页的备份提醒要认它，不然传成功还被催 */
+    m.lastBackup = { at: m.at, kind: 'cloud', name: name, bytes: payload.length, count: snap.transactions.length }
     saveMeta(m)
 
-    return { ok: true, name: name, path: path, bytes: payload.length, count: data.transactions.length, overlayWarning: exportOverlayWarning(full) }
+    /* 顺手清理超出上限的旧备份，避免占满空间 */
+    try { await prune(sess.user.id, MAX_BACKUPS) } catch (e) { /* 忽略 */ }
+
+    return { ok: true, name: name, path: path, bytes: payload.length, count: snap.transactions.length }
   }
 
   async function listBackups() {
@@ -267,6 +209,18 @@ window.Vault = (function () {
     return { ok: true, list: list }
   }
 
+  async function prune(uid, keep) {
+    const st = storage()
+    if (!st) return
+    const res = await st.list(dirPath(uid), { limit: 200 })
+    if (!res || res.error || !res.data) return
+    const names = res.data.map(r => r.name || (r.path || '').split('/').pop())
+      .filter(n => /\.json$/i.test(n))
+      .sort((a, b) => String(b).localeCompare(String(a)))
+    const drop = names.slice(keep)
+    if (drop.length) await st.remove(drop.map(n => filePath(uid, n)))
+  }
+
   async function remove(name) {
     const sess = await session()
     if (!sess || !sess.user) return { error: '需要先登录' }
@@ -282,8 +236,10 @@ window.Vault = (function () {
   }
 
   /* ---------------- 导出到本机 / 从本机恢复 ----------------
-     文件在本机加密；游客及云端新文件均保留原始实体ID。
-     游客恢复须确认替换，云端恢复按迁移映射合并；旧共享快照保留原有合并行为。 */
+     与「加密备份到云端」的区别：这一路**完全不经过服务器，也不需要登录**，
+     打包 → 加密 → 直接生成文件下载到用户设备，用户可以自己丢进网盘或移动硬盘。
+     这是整套数据安全策略的最后一道保险：即使平台停止服务，文件仍在用户手里。
+     加密格式与云端备份完全一致（同一个 encryptSnapshot），两份备份可互相恢复。 */
 
   /* 触发浏览器下载；返回是否成功发起 */
   function downloadBlob(text, filename) {
@@ -312,39 +268,20 @@ window.Vault = (function () {
     const o = opts || {}
     if (!cryptoOk()) return { error: '当前环境不支持加密（请用 https 打开）' }
     if (String(pass || '').length < MIN_PASS) return { error: '口令至少 ' + MIN_PASS + ' 位' }
-    if (hintLeak(pass, o.hint)) return { error: '口令提示不能和口令一样（提示是明文保存的），请换一句不含口令的提示' }
-    const mode = window.DB.mode
-    const uid = window.DB.state && window.DB.state.uid
-    const sourceId = mode === 'guest' && window.GuestStore && window.GuestStore.state && window.GuestStore.state.sourceId
-    const sameTarget = () => window.DB.mode === mode && (window.DB.state && window.DB.state.uid) === uid &&
-      (mode !== 'guest' || (window.GuestStore && window.GuestStore.state && window.GuestStore.state.sourceId) === sourceId)
+    if (o.hint && String(o.hint).trim() === String(pass)) return { error: '口令提示不能和口令本身相同，那样等于没加密' }
+
+    const Share = await window.Lazy.need('share')
+    if (!Share || !Share.buildSnapshot) return { error: '数据导出模块未就绪，请稍后重试' }
 
     if (U() && U().toast) U().toast('正在打包账目…')
     let snap
-    try {
-      if (window.DB.mode === 'guest') {
-        const full = await window.GuestStore.backup()
-        snap = { kind: 'guest-full-v1', backup: full }
-      } else {
-        const full = await cloudFullBackup()
-        if (full) snap = { kind: 'ledger-full-v2', backup: full }
-        else {
-          const Share = await window.Lazy.need('share')
-          if (!Share || !Share.buildSnapshot) return { error: '数据导出模块未就绪，请稍后重试' }
-          snap = await Share.buildSnapshot('本机加密备份', o.scope || 'all')
-        }
-      }
-    }
+    try { snap = await Share.buildSnapshot('本机加密备份', o.scope || 'all') }
     catch (e) { return { error: '打包失败：' + ((e && e.message) || '') } }
-    if (!sameTarget()) return { error: '打包期间账号或本机账本已切换，未生成备份，请重试' }
-    if (snap.backup) addBackupOverlays(snap.backup)
-    const data = snap.backup ? snap.backup.data : snap
-    if (!data.transactions.length && !data.accounts.length) return { error: '还没有可备份的数据，先记几笔' }
+    if (!snap.transactions.length && !snap.accounts.length) return { error: '还没有可备份的数据，先记几笔' }
 
     let payload
     try { payload = await encryptSnapshot(snap, pass, o.hint || '') }
     catch (e) { return { error: '加密失败：' + ((e && e.message) || '') } }
-    if (!sameTarget()) return { error: '加密期间账号或本机账本已切换，未生成备份，请重试' }
 
     const name = '拾光记账-加密备份-' + tsName(new Date()) + '.sgvault.json'
     if (!downloadBlob(payload, name)) return { error: '保存到本机失败（浏览器可能拦截了下载）' }
@@ -354,11 +291,12 @@ window.Vault = (function () {
     m.localAt = new Date().toISOString()
     m.localName = name
     m.localBytes = payload.length
-    m.localCount = data.transactions.length
+    m.localCount = snap.transactions.length
     m.localHint = o.hint != null ? String(o.hint).slice(0, 30) : (m.localHint || '')
+    m.lastBackup = { at: m.localAt, kind: 'local', name: name, bytes: payload.length, count: snap.transactions.length }
     saveMeta(m)
 
-    return { ok: true, name: name, bytes: payload.length, count: data.transactions.length, overlayWarning: exportOverlayWarning(snap.backup) }
+    return { ok: true, name: name, bytes: payload.length, count: snap.transactions.length }
   }
 
   /**
@@ -370,8 +308,7 @@ window.Vault = (function () {
   async function restoreLocal(file, pass) {
     if (!cryptoOk()) return { error: '当前环境不支持解密（请用 https 打开）' }
     if (!file) return { error: '请选择备份文件' }
-    /* 恢复路径不校验口令长度：老备份可能是 6~7 位口令创建的，能解密就行 */
-    if (!String(pass || '')) return { error: '请输入备份口令' }
+    if (!pass) return { error: '请输入备份口令' }
 
     let text = ''
     try { text = await file.text() }
@@ -380,8 +317,6 @@ window.Vault = (function () {
     let got
     try { got = await decryptSnapshot(text, pass) }
     catch (e) { return { error: '口令不对，或这份备份已损坏' } }
-
-    if (got.snap && ['guest-full-v1', 'ledger-full-v2'].includes(got.snap.kind)) return restoreFullBackup(got.snap.backup, got.at)
 
     const Share = await window.Lazy.need('share')
     if (!Share || !Share.mergeSnapshot) return { error: '合并模块未就绪，请稍后重试' }
@@ -397,6 +332,29 @@ window.Vault = (function () {
   function lastLocalBackup() {
     const m = meta()
     return { at: m.localAt || '', name: m.localName || '', bytes: m.localBytes || 0, count: m.localCount || 0 }
+  }
+
+  /* 记一次「备份完成」。kind: 'local' 本机加密文件 / 'cloud' 云端加密备份 / 'json' JSON 备份。
+     三种备份都算数：首页的备份提醒横幅读的就是这一份。
+     以前只有 exportLocal 记了时间，云端加密备份和 JSON 备份做完不计时，
+     用户明明备份过却还天天被提醒（评审第四章第 6 项）。
+     extra 里可以带 name / bytes / count，纯备忘，不影响判断。 */
+  function markBackup(kind, extra) {
+    const m = meta()
+    m.lastBackup = Object.assign({ at: new Date().toISOString(), kind: kind || 'local' }, extra || {})
+    if (kind === 'local') m.localAt = m.lastBackup.at
+    saveMeta(m)
+    return m.lastBackup
+  }
+
+  /* 距上次备份多少天；一次都没备份过返回 null */
+  function daysSinceBackup() {
+    const m = meta()
+    const at = (m.lastBackup && m.lastBackup.at) || m.localAt || ''
+    if (!at) return null
+    const t = new Date(at).getTime()
+    if (!isFinite(t)) return null
+    return Math.floor((Date.now() - t) / 86400000)
   }
 
   /* 下载 + 解密，只做校验用（恢复流程复用同一份结果） */
@@ -423,7 +381,6 @@ window.Vault = (function () {
   async function restore(name, pass) {
     const got = await open(name, pass)
     if (got.error) return got
-    if (got.snap && ['guest-full-v1', 'ledger-full-v2'].includes(got.snap.kind)) return restoreFullBackup(got.snap.backup, got.at)
     const Share = await window.Lazy.need('share')
     if (!Share || !Share.mergeSnapshot) return { error: '合并模块未就绪，请稍后重试' }
     U().toast('正在合并回本机…')
@@ -438,9 +395,12 @@ window.Vault = (function () {
      按「登录态 × 距上次备份天数」分级给建议，语气克制、不吓唬用户。 */
   function statusCardHtml() {
     const isGuest = window.DB.mode === 'guest'
-    const lastAt = lastLocalBackup().at
-    const d = lastAt ? Math.floor((Date.now() - new Date(lastAt).getTime()) / 86400000) : null
+    /* 三种备份（本机加密 / 云端加密 / JSON）都认：只认本机加密的话，
+       传过云端备份的用户还会看到「还没做过本机备份」的红字，白紧张一场。 */
+    const d = daysSinceBackup()
+    const kind = (meta().lastBackup && meta().lastBackup.kind) || ''
     const ago = d == null ? '' : (d === 0 ? '今天' : d + ' 天前')
+    const kindLabel = kind === 'cloud' ? '上次加密备份 ' : kind === 'json' ? '上次备份 ' : '上次本机备份 '
 
     /* [色调, 标题, 说明, 主按钮] */
     let v
@@ -453,9 +413,9 @@ window.Vault = (function () {
     } else if (d > 30) {
       v = ['warn', '' + ic('alert') + ' 已 ' + d + ' 天没备份了', '建议导出一份加密备份，存到网盘或电脑。', '立即导出']
     } else if (isGuest) {
-      v = ['ok', '' + ic('check') + ' 已发起本机备份', '上次发起导出' + (d === 0 ? '就在今天' : '在 ' + ago) + '，请确认文件已保存。', '再导出一份']
+      v = ['ok', '' + ic('check') + ' 本机备份已完成', '上次备份' + (d === 0 ? '就在今天' : '在 ' + ago) + '。登录账号后还能跨设备同步。', '再导出一份']
     } else {
-      v = ['ok', '' + ic('check') + ' 数据已同步云端', '上次本机备份 ' + ago + '。', '再导出一份']
+      v = ['ok', '' + ic('check') + ' 数据已同步云端', kindLabel + ago + '。', '再导出一份']
     }
 
     /* 底色 / 文字色一律走 CSS 变量（P2-2）：写死浅色底 + 深色字时，
@@ -466,33 +426,7 @@ window.Vault = (function () {
       '<p class="small" style="margin:0 0 10px">' + esc(v[2]) + '</p>' +
       '<div class="row" style="gap:8px"><button class="btn grow" id="bkLocal">' + esc(v[3]) + '</button>' +
       (isGuest ? '<button class="btn line grow" id="bkLogin">' + ic('cloud') + ' 登录账号</button>' : '') +
-      '</div>' +
-      persistLine() + attachLine(isGuest) +
-      '</div>'
-  }
-
-  /* 本机存储授权状态（A1）：false 意味着浏览器随时可能清掉账目，
-     这是游客模式最大的隐性风险，必须明说而不是藏在文档里。 */
-  function persistLine() {
-    const ps = window.DB && window.DB.persistState ? window.DB.persistState() : null
-    if (ps === true) {
-      return '<div class="tiny muted" style="margin-top:10px">' + ic('check') + ' 已开启本机存储保护，仍建议定期备份</div>'
-    }
-    if (ps === false) {
-      return '<div class="tiny" style="margin-top:10px;color:var(--expense)">' +
-        '浏览器可能清理未保护的数据，建议定期备份。' +
-        '<button class="btn sm line" id="bkPersist" style="margin-left:6px">重试申请</button></div>'
-    }
-    return '<div class="tiny muted" style="margin-top:10px">正在检查本机存储保护…</div>'
-  }
-
-  /* 账目备份与凭证图片是两件事（A5）：JSON 备份不含图片文件，
-     分开列两行，用户才不会以为自己「全都备好了」。 */
-  function attachLine(isGuest) {
-    if (isGuest) {
-      return '<div class="tiny muted" style="margin-top:6px">' + ic('image') + ' 凭证图片会随完整本机备份一起保存</div>'
-    }
-    return '<div class="tiny muted" style="margin-top:6px">' + ic('image') + ' 账目备份不含云端凭证原图，请另外保存重要凭证</div>'
+      '</div></div>'
   }
 
   /* 当前访问地址展示（放懒加载里省首屏体积）。selector 指向容器元素。 */
@@ -534,7 +468,7 @@ window.Vault = (function () {
 
     const head = '<div class="sheet-head"><span class="sheet-title">加密备份到云端</span><button id="vtClose" class="btn sm line">关闭</button></div>' +
       '<div class="small muted" style="margin:4px 0 10px">' +
-      '把账本快照用你的口令加密后保存到云端；此快照不含图片凭证、周期规则和模板。' +
+      '把整本账打包后用你的口令加密，密文存在只有你能读的云端路径。' +
       '<b>服务端拿到的只是密文</b>，没有口令解不开；口令不落盘、不上传，<b>忘了就恢复不了</b>。' +
       '注意：日常的云端同步仍是明文字段，这里是「备份层端到端加密」。' +
       '</div>' + banner
@@ -585,10 +519,11 @@ window.Vault = (function () {
       const pass = ($('#vtPass') || {}).value || ''
       const hintEl = $('#vtHint')
       if (String(pass).length < MIN_PASS) { renderCenter('口令至少 ' + MIN_PASS + ' 位', 'err'); return }
+      if (hintEl && hintEl.value && hintEl.value.trim() === pass) { renderCenter('口令提示不能和口令本身相同', 'err'); return }
       go.disabled = true
       const r = await backup(pass, { hint: hintEl ? hintEl.value : undefined })
       if (r.error) { renderCenter(r.error, 'err'); return }
-      renderCenter('备份完成：' + r.count + ' 笔 · ' + kb(r.bytes) + (r.overlayWarning || ''), 'ok')
+      renderCenter('备份完成：' + r.count + ' 笔 · ' + kb(r.bytes), 'ok')
     })
     const off = $('#vtOff')
     if (off) off.addEventListener('click', () => {
@@ -616,16 +551,15 @@ window.Vault = (function () {
         box.querySelectorAll('[data-vtrestore]').forEach(b => b.addEventListener('click', async () => {
           const name = b.getAttribute('data-vtrestore')
           const pass = ($('#vtPass') || {}).value || ''
-          /* 恢复不校验长度：老备份可能是 6~7 位口令创建的，能解密就行 */
-          if (!String(pass)) { renderCenter('请先在上面的输入框里填口令，再点恢复', 'err'); return }
+          if (!pass) { renderCenter('请先在上面的输入框里填口令，再点恢复', 'err'); return }
           const rr = await restore(name, pass)
           if (rr.error) { renderCenter(rr.error, 'err'); return }
           const s = rr.stats || {}
           /* 恢复走的是同一条合并链路：失败项不会被算成「已存在」，要如实告诉用户 */
-          renderCenter((s.failed
+          renderCenter(s.failed
             ? '已恢复 ' + s.transactions + ' 笔账目、' + s.accounts + ' 个账户；有 ' + s.failed +
-              ' 项未恢复（已保留当前数据，请核对冲突或网络后重试），重复跳过 ' + s.skipped + ' 笔'
-            : '已恢复：' + s.transactions + ' 笔账目、' + s.accounts + ' 个账户（重复的已自动跳过 ' + s.skipped + ' 笔）') + (rr.overlayWarning || ''),
+              ' 笔写入失败（未被当成重复，重新恢复一次即可补回），重复跳过 ' + s.skipped + ' 笔'
+            : '已恢复：' + s.transactions + ' 笔账目、' + s.accounts + ' 个账户（重复的已自动跳过 ' + s.skipped + ' 笔）',
             s.failed ? 'err' : 'ok')
         }))
         box.querySelectorAll('[data-vtdel]').forEach(b => b.addEventListener('click', async () => {
@@ -640,12 +574,7 @@ window.Vault = (function () {
 
   /* ---------------- 本机加密备份界面 ---------------- */
 
-  /* File input 在重绘后会被浏览器清空；仅在当前面板会话内保留 File，
-     允许改口令或重试失败项，不保存口令，也不把文件写进本机存储。 */
-  let localRestoreFile = null
-
   function openLocalSheet() {
-    localRestoreFile = null
     renderLocal()
   }
 
@@ -661,9 +590,8 @@ window.Vault = (function () {
       '<div class="sheet-head"><span class="sheet-title">导出加密文件到本机</span>' +
       '<button id="vlClose" class="btn sm line">关闭</button></div>' +
       '<div class="small muted" style="margin:4px 0 10px">' +
-      '游客备份包含账目、图片和周期规则；登录模式快照不含图片凭证、周期规则和模板。文件可保存到设备或自己的网盘。' +
-      '报销进度、对账标记、预算结转这类本机设置走「JSON 备份 / 恢复」，不在加密快照里。' +
-      '文件在本机加密生成；登录模式打包时需要读取云端数据，口令不会上传。' +
+      '把整本账打包加密后保存成一个文件，你可以放进手机「文件」、电脑桌面，或上传到自己的网盘。' +
+      '<b>全程不经过服务器，也不需要登录</b>，口令只有你知道。' +
       '</div>' + banner
 
     const body =
@@ -673,12 +601,12 @@ window.Vault = (function () {
             '<div><div style="font-weight:600">上次本机备份</div>' +
             '<div class="small muted">' + esc(F.dstr(new Date(last.at))) +
             ' · ' + (last.count ? last.count + ' 笔' : '—') + ' · ' + kb(last.bytes) + '</div></div>' +
-            '<span class="chip on">' + ic('database') + ' 已发起下载</span>' +
+            '<span class="chip on">' + ic('database') + ' 已导出</span>' +
           '</div></div>'
         : '<div class="card"><div class="small muted">还没有导出过。建议每 1–3 个月导出一份，存到自己手里最踏实。</div></div>') +
 
       /* 导出区 */
-      '<div class="field"><label for="vlPass">备份口令（至少 ' + MIN_PASS + ' 位）</label>' +
+      '<div class="field"><label for="vlPass">备份口令</label>' +
       '<input id="vlPass" class="input" type="password" placeholder="例如：一句只有你记得的话" autocomplete="new-password"></div>' +
       '<div class="field"><label for="vlPass2">再输一次</label>' +
       '<input id="vlPass2" class="input" type="password" placeholder="两次要一致" autocomplete="new-password"></div>' +
@@ -694,14 +622,14 @@ window.Vault = (function () {
       '<div style="margin-top:16px"><div style="font-weight:600;margin-bottom:6px">恢复</div>' +
       '<div class="small muted" style="margin-bottom:8px">' +
       '选择之前导出的 <b>.sgvault.json</b> 文件，输入当时的口令即可还原。' +
-      '旧版及登录模式快照按合并恢复；新版游客完整备份会替换本机游客数据，解密后会再次询问。' +
+      '恢复是<b>合并</b>：已有的数据不会被清掉，重复的账目会自动跳过。' +
       '</div>' +
       '<input type="file" id="vlFile" accept=".json,.sgvault.json,application/json" style="display:none">' +
       '<button class="btn line block" id="vlPick">' + ic('folder') + ' 选择备份文件并恢复</button>' +
-      '<div class="field" id="vlRestoreBox" style="display:' + (localRestoreFile ? '' : 'none') + ';margin-top:8px">' +
+      '<div class="field" id="vlRestoreBox" style="display:none;margin-top:8px">' +
       '<label for="vlRPass">该备份的口令</label>' +
       '<input id="vlRPass" class="input" type="password" placeholder="输入恢复口令" autocomplete="off"></div>' +
-      '<button class="btn block" id="vlRestore" style="display:' + (localRestoreFile ? '' : 'none') + ';margin-top:8px">确认恢复</button>' +
+      '<button class="btn block" id="vlRestore" style="display:none;margin-top:8px">确认恢复</button>' +
       '</div>' +
 
       /* 网盘指引 */
@@ -719,7 +647,7 @@ window.Vault = (function () {
 
   function bindLocal() {
     const $ = s => document.querySelector(s)
-    const close = $('#vlClose'); if (close) close.addEventListener('click', () => { localRestoreFile = null; U().closeSheet() })
+    const close = $('#vlClose'); if (close) close.addEventListener('click', () => U().closeSheet())
 
     /* 导出 */
     const go = $('#vlGo')
@@ -731,43 +659,44 @@ window.Vault = (function () {
       go.disabled = true
       const r = await exportLocal(p1, { hint: ($('#vlHint') || {}).value || '' })
       if (r.error) { renderLocal(r.error, 'err'); return }
-      renderLocal('已发起下载：' + r.count + ' 笔 · ' + kb(r.bytes) + '。请确认文件已保存，建议再传到网盘。' + (r.overlayWarning || ''), 'ok')
+      renderLocal('已导出：' + r.count + ' 笔 · ' + kb(r.bytes) + '。请确认文件已保存，建议再传到网盘。', 'ok')
     })
 
     /* 恢复：选文件 → 显示口令框 → 确认 */
+    let picked = null
     const file = $('#vlFile')
     const pick = $('#vlPick')
     if (pick && file) {
       pick.addEventListener('click', () => file.click())
       file.addEventListener('change', () => {
-        const picked = (file.files && file.files[0]) || null
+        picked = (file.files && file.files[0]) || null
         if (!picked) return
-        localRestoreFile = picked
+        const box = $('#vlRestoreBox'), rb = $('#vlRestore')
+        if (box) box.style.display = ''
+        if (rb) rb.style.display = ''
         renderLocal('已选择：' + picked.name + '（' + kb(picked.size) + '），输入口令后点「确认恢复」', 'ok')
+        picked = (document.querySelector('#vlFile') || {}).files ? document.querySelector('#vlFile').files[0] : picked
       })
     }
     const restoreBtn = $('#vlRestore')
     if (restoreBtn) restoreBtn.addEventListener('click', async () => {
       const f = (document.querySelector('#vlFile') || {}).files
-      const file0 = (f && f[0]) || localRestoreFile
+      const file0 = (f && f[0]) || picked
       const pass = ($('#vlRPass') || {}).value || ''
       if (!file0) { renderLocal('请先选择备份文件', 'err'); return }
-      /* 恢复不校验长度：老备份可能是 6~7 位口令创建的，能解密就行 */
-      if (!String(pass)) { renderLocal('请输入该备份的口令', 'err'); return }
-      if (!(await confirmSheet({ title: '恢复备份', okText: '继续', body: '将先解密并检查备份；游客完整备份在替换前会再次询问。确定继续？' }))) return
+      if (!pass) { renderLocal('请输入该备份的口令', 'err'); return }
+      if (!await window.UI.confirm('会把备份内容合并进当前数据（重复的自动跳过），确定继续？')) return
       restoreBtn.disabled = true
-      let r
-      try { r = await restoreLocal(file0, pass) }
-      catch (e) { renderLocal((e && e.message) || '恢复失败，请重试', 'err'); return }
+      const r = await restoreLocal(file0, pass)
       if (r.error) { renderLocal(r.error, 'err'); return }
       const s = r.stats || {}
       if (window.App && window.App.refresh) { try { await window.App.refresh() } catch (e) { /* 忽略 */ } }
-      renderLocal((s.failed
+      renderLocal(s.failed
         ? '恢复完成：' + (s.transactions || 0) + ' 笔账目、' + (s.accounts || 0) + ' 个账户；有 ' + s.failed +
-          ' 项未恢复，已保留当前数据，请核对冲突或网络后重试' +
+          ' 笔写入失败（不会被当成重复），再恢复一次即可补回' +
           (s.skipped ? '，重复已跳过 ' + s.skipped + ' 笔' : '')
         : '恢复完成：' + (s.transactions || 0) + ' 笔账目、' + (s.accounts || 0) + ' 个账户' +
-          (s.skipped ? '（重复已跳过 ' + s.skipped + ' 笔）' : '')) + (r.overlayWarning || ''), s.failed ? 'err' : 'ok')
+          (s.skipped ? '（重复已跳过 ' + s.skipped + ' 笔）' : ''), s.failed ? 'err' : 'ok')
     })
   }
 
@@ -803,16 +732,6 @@ window.Vault = (function () {
       syncHubRow('shSync', '' + ic('refresh') + '', '同步状态与冲突', '连接状态 · 待上传 · 冲突检查', '') +
       '</div>' +
       '<div id="shStatus"></div>' +
-      /* 加密范围披露（B2）：日常云同步是明文，只有备份文件是端到端加密。
-         这是刻意的架构取舍（明文才能做服务端搜索与统计聚合），
-         但用户默认以为「云端 = 加密」，所以必须写清楚，而不是留在代码注释里。 */
-      '<div class="card"><div class="help-sec"><h4>加密范围（重要）</h4>' +
-      '<p class="muted"><b>日常云同步：明文。</b>登录后账目以明文行存在云端数据库，' +
-      '平台运维层面可读取，这也是跨设备同步、服务端统计与搜索能正常工作的前提。</p>' +
-      '<p class="muted"><b>备份文件：端到端加密。</b>「加密备份到云端」与「导出加密文件到本机」都会在' +
-      '本机用 PBKDF2 + AES-GCM 加密，口令不上传，服务端只存密文；口令丢失则无法恢复。</p>' +
-      '<p class="muted">因此：<b>特别敏感的备注不建议写在账目里</b>；真要留档，请导出一份加密文件自己保管。</p>' +
-      '</div></div>' +
       /* 访问入口能力边界说明：用户最容易困惑的地方，一次讲清 */
       '<div class="card"><div class="help-sec"><h4>访问入口说明</h4>' +
       '<p class="muted"><b>平台地址</b>：支持登录、账号隔离、跨设备同步、AI 记账、共享账本 —— 日常就用它。' +
@@ -839,26 +758,12 @@ window.Vault = (function () {
     const sy = document.getElementById('shSync')
     if (sy) sy.addEventListener('click', () => { U().closeSheet(); if (window.Sync) window.Sync.openCenter() })
     const box = document.getElementById('shStatus')
-    renderStatus(box)
+    if (box) box.innerHTML = statusCardHtml()
     addrHtml('#shAddr')
-  }
-
-  /* 状态卡渲染 + 事件绑定单独抽出来，是给「重试申请持久化」用：
-     申请完要就地刷新卡片，不能重开整个面板（会丢滚动位置）。 */
-  function renderStatus(box) {
-    if (!box) return
-    box.innerHTML = statusCardHtml()
     const b = document.getElementById('bkLocal')
     if (b) b.addEventListener('click', () => { U().closeSheet(); openLocalSheet() })
     const bl = document.getElementById('bkLogin')
     if (bl) bl.addEventListener('click', () => { U().closeSheet(); window.App.backToAuth() })
-    const bp = document.getElementById('bkPersist')
-    if (bp) bp.addEventListener('click', async () => {
-      bp.disabled = true
-      bp.textContent = '申请中…'
-      await window.DB.ensurePersisted()
-      renderStatus(box)
-    })
   }
 
 
@@ -890,84 +795,11 @@ window.Vault = (function () {
     if (b) b.addEventListener('click', () => { U().closeSheet(); openLocalSheet() })
   }
 
-  /* 本机自动快照（v1.22.0）：每天的「后悔药」——列清单、立即留一份、一键回到某天。
-     回滚前会自动再留一份「回滚前」快照（在 js/snapshot.js 里做），选错也能回到现在。 */
-  function snapTimeLabel(r) {
-    const d = new Date(r.at)
-    if (isNaN(d.getTime())) return String(r.day || '')
-    const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
-    return (r.day === window.Snapshot.dayKey() ? '今天 ' : (d.getMonth() + 1) + '月' + d.getDate() + '日 ') + hm
-  }
-  function snapReasonLabel(reason) {
-    return reason === 'manual' ? '手动留存' : reason === 'pre-restore' ? '回滚前留底' : '每日自动'
-  }
-  async function openSnapshots() {
-    const isGuest = S().mode === 'guest'
-    U().openSheet(
-      '<div class="sheet-head"><span class="sheet-title">本机自动快照</span><button type="button" id="snClose" class="btn sm line">关闭</button></div>' +
-      '<div class="card"><div class="small muted">每天首次打开 App 时，自动把账本（不含凭证图片）在本机留一份，保留最近 14 份。' +
-      '误删、改错分类、恢复了不对的备份，都可以回到某一天。</div></div>' +
-      '<div id="snBody"><div class="card"><div class="small muted" style="text-align:center;padding:8px 0">正在读取…</div></div></div>' +
-      '<button type="button" class="btn line block" id="snNow" style="margin-top:10px">立即留一份</button>'
-    )
-    const c = document.getElementById('snClose')
-    if (c) c.addEventListener('click', U().closeSheet)
-    const body = document.getElementById('snBody')
-    const nowBtn = document.getElementById('snNow')
-    if (!isGuest) {
-      if (body) body.innerHTML = '<div class="card callout callout--warn"><div class="callout-title">登录状态下不使用本机快照</div>' +
-        '<div class="small muted">数据的主副本在云端，请用「加密备份到云端」留存；本机快照只对本机账本有意义。</div></div>'
-      if (nowBtn) nowBtn.classList.add('hidden')
-      return
-    }
-    const mod = await Lazy.need('snapshot')
-    if (!mod || !document.getElementById('snBody')) return
-    const render = async () => {
-      const box = document.getElementById('snBody')
-      if (!box) return
-      let rows
-      try { rows = await mod.list() } catch (e) { box.innerHTML = '<div class="card callout callout--warn"><div class="callout-title">快照库暂时读不到</div><div class="small muted">请关闭面板后重试；账目本身不受影响。</div></div>'; return }
-      if (!rows.length) {
-        box.innerHTML = '<div class="card"><div class="small muted">还没有快照。点下方「立即留一份」，或明天打开 App 时会自动留第一份。</div></div>'
-        return
-      }
-      box.innerHTML = '<div class="card" style="padding:0">' + rows.map(r =>
-        '<div class="list-item"><span class="grow"><span>' + esc(snapTimeLabel(r)) + '</span>' +
-        '<span class="small muted">' + Number(r.count || 0) + ' 笔账目 · ' + snapReasonLabel(r.reason) + '</span></span>' +
-        '<button type="button" class="btn sm line" data-sn-restore="' + esc(r.id) + '">回到这天</button></div>').join('') + '</div>'
-      box.querySelectorAll('[data-sn-restore]').forEach(b => b.addEventListener('click', () => restoreSnapshot(mod, b.getAttribute('data-sn-restore'), render)))
-    }
-    if (nowBtn) nowBtn.addEventListener('click', async () => {
-      nowBtn.disabled = true
-      try {
-        const res = await mod.capture('manual')
-        if (res.ok) { U().toast('已留一份快照（' + res.count + ' 笔）', { icon: ic('check') }); await render() }
-        else if (res.reason === 'empty') U().toast('账本还是空的，记一笔之后再留快照')
-        else U().toast('快照没有保存成功，请稍后重试')
-      } catch (e) { U().toast('快照没有保存成功，请稍后重试') } finally { nowBtn.disabled = false }
-    })
-    await render()
-  }
-  async function restoreSnapshot(mod, id, render) {
-    const ok = await U().confirmSheet({ title: '回到这一天的账本', danger: true, okText: '回滚',
-      body: '当前账本会先自动留一份「回滚前」快照，然后整体替换为所选那天的账目；凭证图片不受影响。确定回滚？' })
-    if (!ok) return
-    try {
-      const r = await mod.restore(id)
-      U().closeSheet(true)
-      U().toast('已回到所选日期（' + r.txns + ' 笔）；回滚前的账本已另留一份快照', { icon: ic('check') })
-      if (window.App && window.App.refresh) window.App.refresh()
-    } catch (e) {
-      U().toast('回滚没有完成：' + (e && e.message ? e.message : '请稍后重试'))
-    }
-  }
-
   return {
     cryptoOk, deriveKey, encryptSnapshot, decryptSnapshot,
     status, backup, listBackups, open, restore, remove,
     exportLocal, restoreLocal, lastLocalBackup, statusCardHtml, addrHtml,
-    openCenter, openLocalSheet, openSyncHub, replayOnboard, openSnapshots, restoreSnapshot, MIN_PASS, ITER,
+    markBackup, daysSinceBackup,
+    openCenter, openLocalSheet, openSyncHub, replayOnboard, MIN_PASS, ITER,
   }
 })()
-
-

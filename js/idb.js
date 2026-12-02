@@ -1,48 +1,53 @@
 /* 极简 IndexedDB 封装：游客模式的本地数据层 */
 window.Idb = (function () {
   const DB_NAME = 'ledger10-guest'
-  /* v5：新增 overlays 表（本机覆盖层的镜像，见 js/overlay.js）。
-     表名进 STORES 后 replaceAll 的校验与恢复备份的理解都不用改 —— 它按 map 里的
-     键名取表，overlays 不在备份 map 里就天然不会被「恢复」清掉。 */
+  /* v4：附件「元数据」与「Blob」分表（评审 3.5-1）。
+     老库里 attachments 每行都带着 blob，listAttachments / storageUsage 只想读元数据，
+     却被逼把几百 MB 照片全拉进内存。v4 起 blob 搬到 attachment_blobs，
+     原行只留元数据。
+     v5：新增 networth_snapshots（每日净值快照，js/networth.js）。
+     只在本机存一份「今天净资产是多少」，资产趋势图就不用每次把全部账目
+     重新扫一遍倒推。keyPath 仍是 id，行里自带 id（uid#日期），不占自增序列。 */
   const VERSION = 5
-  const STORES = ['accounts', 'categories', 'transactions', 'attachments', 'budgets', 'recurring', 'books', 'goals', 'templates', 'metadata', 'overlays']
+  const STORES = ['accounts', 'categories', 'transactions', 'attachments', 'attachment_blobs', 'budgets', 'recurring', 'books', 'goals', 'templates', 'networth_snapshots']
   let dbPromise = null
 
   function open() {
     if (dbPromise) return dbPromise
-    const pending = new Promise((resolve, reject) => {
+    dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, VERSION)
-      let cancelled = false
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (ev) => {
         const db = req.result
+        const old = ev.oldVersion || 0
         STORES.forEach(name => {
           if (!db.objectStoreNames.contains(name)) {
             db.createObjectStore(name, { keyPath: 'id', autoIncrement: true })
           }
         })
-      }
-      req.onsuccess = () => {
-        const db = req.result
-        /* blocked 已报错后请求仍可能完成；关闭迟到连接，避免它继续挡住升级。 */
-        if (cancelled) { db.close(); return }
-        db.onversionchange = () => {
-          db.close()
-          if (dbPromise === pending) dbPromise = null
+        /* v3 → v4 数据搬运：必须在升级事务里做完，否则下次打开又是老结构。
+           放在 try 里是因为个别浏览器在 versionchange 事务内 getAll 可能抛错，
+           迁移失败不阻塞启动（元数据仍在，只是 blob 还挂在老行上，读取端两条路都认）。 */
+        if (old > 0 && old < 4) {
+          try {
+            const src = req.transaction.objectStore('attachments')
+            const dst = req.transaction.objectStore('attachment_blobs')
+            const all = src.getAll()
+            all.onsuccess = () => {
+              ;(all.result || []).forEach(r => {
+                if (r && r.blob) {
+                  dst.put({ id: r.id, blob: r.blob })
+                  delete r.blob
+                  src.put(r)
+                }
+              })
+            }
+          } catch (e) { /* 忽略，见上 */ }
         }
-        resolve(db)
       }
-      req.onblocked = () => {
-        cancelled = true
-        if (dbPromise === pending) dbPromise = null
-        reject(new Error('本机数据库升级被其他标签页阻止，请关闭本应用的其他标签页后重试'))
-      }
-      req.onerror = () => {
-        if (dbPromise === pending) dbPromise = null
-        reject(req.error)
-      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
     })
-    dbPromise = pending
-    return pending
+    return dbPromise
   }
 
   function tx(db, store, mode) {
@@ -53,15 +58,6 @@ window.Idb = (function () {
     return open().then(db => new Promise((resolve, reject) => {
       const req = tx(db, store, 'readonly').getAll()
       req.onsuccess = () => resolve(req.result || [])
-      req.onerror = () => reject(req.error)
-    }))
-  }
-
-  /* 只数条数，不取值：attachments 里全是图片 Blob，getAll 会把几百 MB 读进内存 */
-  function count(store) {
-    return open().then(db => new Promise((resolve, reject) => {
-      const req = tx(db, store, 'readonly').count()
-      req.onsuccess = () => resolve(req.result || 0)
       req.onerror = () => reject(req.error)
     }))
   }
@@ -90,35 +86,6 @@ window.Idb = (function () {
     return write(store, objectStore => objectStore.clear(), true)
   }
 
-  /* 多表原子替换：恢复备份专用（P0 修复）。
-     旧实现 restore 是「先 deleteDatabase 毁库、再逐行写回」，中途失败 =
-     本机全部数据不可逆丢失。这里把所有 store 的 clear+put 放进同一个事务：
-     任一 store 写失败整体回滚，恢复前的数据原样保留。 */
-  function replaceAll(map) {
-    if (!map || typeof map !== 'object' || Array.isArray(map)) return Promise.reject(new Error('备份数据格式不正确'))
-    const stores = Object.keys(map)
-    if (stores.some(s => STORES.indexOf(s) < 0 || !Array.isArray(map[s]))) return Promise.reject(new Error('备份数据表格式不正确'))
-    return open().then(db => new Promise((resolve, reject) => {
-      if (!stores.length) { resolve(true); return }
-      const transaction = db.transaction(stores, 'readwrite')
-      let writeError = null
-      transaction.oncomplete = () => resolve(true)
-      transaction.onabort = () => reject(writeError || transaction.error || new Error('本机存储未提交，原数据未受影响，请重试或改用导出文件恢复'))
-      /* DataError / DataCloneError 会同步抛出，不会自动中止已经排队的 clear。
-         只有显式 abort 才能保证所有表仍是恢复前的内容。 */
-      try {
-        stores.forEach(s => {
-          const os = transaction.objectStore(s)
-          os.clear()
-          for (const row of map[s]) os.put(row)
-        })
-      } catch (e) {
-        writeError = e
-        transaction.abort()
-      }
-    }))
-  }
-
   // A request can succeed before its transaction aborts (quota / disk failure).
   // Only a completed transaction is a durable successful write.
   function write(store, operation, fixedResult) {
@@ -128,6 +95,26 @@ window.Idb = (function () {
       transaction.oncomplete = () => resolve(fixedResult === undefined ? req.result : fixedResult)
       transaction.onabort = () => reject(transaction.error || req.error || new Error('本机存储未提交，请重试或导出备份'))
       transaction.onerror = () => reject(transaction.error || req.error || new Error('本机存储失败'))
+    }))
+  }
+
+  /* All stores commit together; an invalid row or quota failure rolls back the clear. */
+  function replaceAll(data) {
+    return open().then(db => new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORES, 'readwrite')
+      transaction.oncomplete = () => resolve(true)
+      transaction.onabort = () => reject(transaction.error || new Error('恢复未提交，原数据已保留'))
+      transaction.onerror = () => { /* onabort reports the final rolled-back result */ }
+      try {
+        STORES.forEach(name => {
+          const store = transaction.objectStore(name)
+          store.clear()
+          ;(data[name] || []).forEach(row => store.add(row))
+        })
+      } catch (error) {
+        transaction.abort()
+        reject(error)
+      }
     }))
   }
 
@@ -143,6 +130,5 @@ window.Idb = (function () {
     })
   }
 
-  return { all, count, get, put, add, del, clear, replaceAll, destroy, STORES }
+  return { all, get, put, add, del, clear, replaceAll, destroy, STORES }
 })()
-

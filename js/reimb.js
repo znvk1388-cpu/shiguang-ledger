@@ -7,7 +7,7 @@
  * 数据边界（项目硬约束：不能改表结构）：
  *   - 账目表只保留原有的 reimbursable 布尔位（「这笔要报销」）
  *   - 三态（待报销 / 部分报销 / 已报销）、预计金额、已收金额、核销时间
- *     按账号或游客账本分别写入本机 localStorage 覆盖层；旧版无主数据保留，不自动认领
+ *     全部写本机 localStorage 的 `ledger10_reimb` 覆盖层
  *   - 覆盖层丢失（换设备 / 清缓存）时自动退回「待报销」，不会凭空多钱
  *
  * 口径：核销只改状态，不写任何新账目 —— 这样月支出 / 收入 / 净资产都不变，
@@ -17,26 +17,15 @@
   'use strict'
   const F = window.Fmt
   const S = window.DB
-  const shownAmount = cents => F.privacy && F.privacy() ? '****' : F.yuan(cents)
-  function key() {
-    const id = S.mode === 'cloud' ? S.state && S.state.uid : S.mode === 'guest' ? S.state && S.state.sourceId : ''
-    if (!id) throw new Error('无法确认当前身份，请重新打开报销台账')
-    return 'ledger10_reimb_v2:' + encodeURIComponent(JSON.stringify([S.mode, String(id)]))
-  }
+  const KEY = 'ledger10_reimb'
 
   const STATUS_LABEL = { pending: '待报销', partial: '部分报销', done: '已报销' }
 
   function all() {
-    const k = key()
-    try {
-      const value = JSON.parse(localStorage.getItem(k) || '{}')
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid')
-      return value
-    } catch (e) { throw new Error('读取报销进度失败，请检查本机存储') }
+    try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {} } catch (e) { return {} }
   }
   function saveAll(m) {
-    const k = key()
-    try { localStorage.setItem(k, JSON.stringify(m)) } catch (e) { throw new Error('保存失败，请检查本机存储空间和权限') }
+    try { localStorage.setItem(KEY, JSON.stringify(m)) } catch (e) { /* 隐私模式忽略 */ }
   }
   function get(id) { return all()[String(id)] || null }
 
@@ -107,13 +96,13 @@
     const done = x.status === 'done'
     return '<div class="reimb-row' + (done ? ' done' : '') + '" data-rid="' + t.id + '">' +
       '<div class="reimb-main">' +
-      '<div class="reimb-line1"><b class="num">¥' + shownAmount(F.toCents(t.amount)) + '</b>' +
+      '<div class="reimb-line1"><b class="num">¥' + F.yuan(t.amount) + '</b>' +
       '<span class="reimb-tag ' + x.status + '">' + (STATUS_LABEL[x.status] || '待报销') + '</span></div>' +
       '<div class="reimb-line2 small muted">' + F.humanDay(t.occurred_at) + ' · ' +
       F.escapeHtml((cat && cat.name) || '未分类') + (acc ? ' · ' + F.escapeHtml(acc) : '') +
       (t.note ? ' · ' + F.escapeHtml(t.note) : '') + '</div>' +
       '<div class="reimb-line3 tiny muted">' +
-      (done ? '已收 ¥' + shownAmount(F.toCents(t.amount)) : '已垫付 ' + x.age + ' 天 · 待收 ¥' + shownAmount(x.outstanding)) +
+      (done ? '已收 ¥' + F.yuan(F.toCents(t.amount)) : '已垫付 ' + x.age + ' 天 · 待收 ¥' + F.yuan(x.outstanding)) +
       '</div></div>' +
       '<div class="reimb-acts">' +
       (done
@@ -123,80 +112,53 @@
       '</div></div>'
   }
 
-  function legacyHtml() {
-    let raw
-    try { raw = localStorage.getItem('ledger10_reimb') } catch (e) { return '' }
-    if (!raw) return ''
-    const intro = '<div class="card small"><b>旧版报销记录</b><br>旧数据没有记录所属账号或账本，未自动套用。请在本机逐笔核对；下方仅供查看，旧数据仍然保留。'
-    try {
-      const data = JSON.parse(raw)
-      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('invalid')
-      const rows = Object.entries(data).map(([id, r]) => {
-        r = r && typeof r === 'object' && !Array.isArray(r) ? r : {}
-        const amount = value => Number.isSafeInteger(value) && value >= 0 ? '¥' + shownAmount(value) : '未记录'
-        const status = STATUS_LABEL[r.status] || '状态未知'
-        return '<div class="list-item"><div class="grow">账目 ID：' + F.escapeHtml(id) + '<br>' +
-          F.escapeHtml(status) + ' · 已收 ' + amount(r.received) + ' · 预计 ' + amount(r.expect) +
-          (typeof r.at === 'string' ? '<br>记录时间：' + F.escapeHtml(r.at) : '') + '</div></div>'
-      }).join('')
-      return intro + '<details><summary>查看旧版明细</summary>' + (rows || '没有旧记录') + '</details></div>'
-    } catch (e) { return intro + '<br>旧数据无法解析，请保留本机数据并联系技术支持。</div>' }
-  }
-
   async function openPanel() {
-    let box, owner
-    try { owner = key(); box = await summary() } catch (e) { window.UI.toast(e.message || '读取报销进度失败'); return }
-    const sameOwner = () => {
-      try { if (key() === owner) return true } catch (e) { /* 身份不可用 */ }
-      window.UI.toast('账号或游客账本已切换，请重新打开报销台账')
-      return false
-    }
-    if (!sameOwner()) return
+    const box = await summary()
     const body = box.items.length
       ? box.items.map(rowHtml).join('')
       : '<div class="empty" style="padding:26px 0"><div class="big">' + ic('receipt') + '</div>没有待报销的账目' +
         '<div class="small" style="margin-top:6px">记一笔时勾选「需要报销」，就会出现在这里</div></div>'
+    /* 超期垫付提醒（评审第四章第 4 项）：钱是自己先垫出去的，压 30 天以上
+       多半是忘了催。放在汇总卡里，一眼能看到「该催了」的有多少。 */
+    const open = box.items.filter(x => x.status !== 'done')
+    const od = open.filter(x => Number(x.age) >= 30)
+    const odCents = od.reduce((a, x) => a + Number(x.outstanding || 0), 0)
+    const odHtml = od.length
+      ? '<div class="tiny" style="margin-top:8px;color:var(--warn-ink);font-weight:600">' +
+        '其中 ' + od.length + ' 笔已垫付超过 30 天，合计 ¥' + F.yuan(odCents) + '，该催一下了</div>'
+      : ''
     window.UI.openSheet(
       '<div class="sheet-head"><span class="sheet-title">报销台账</span>' +
       '<button id="rbClose" class="btn sm line">关闭</button></div>' +
-      legacyHtml() +
       '<div class="card reimb-sum">' +
       '<div class="between"><span class="small muted">待收合计</span>' +
       '<span class="small muted">' + box.pendingCount + ' 笔待收 · ' + box.doneCount + ' 笔已收</span></div>' +
-      '<div class="num" style="font-size:28px;font-weight:800;margin-top:2px">¥' + shownAmount(box.outstanding) + '</div>' +
+      '<div class="num" style="font-size:28px;font-weight:800;margin-top:2px">¥' + F.yuan(box.outstanding) + '</div>' +
+      odHtml +
       '<div class="tiny muted" style="margin-top:6px">代垫本身已计入当月支出；核销只改状态、不写新账目，' +
       '所以月支出 / 收入 / 净资产都不会变。真正到账的钱请用「转账」记录，不要记成收入。</div>' +
       '</div>' + body
     )
     document.getElementById('rbClose').onclick = () => window.UI.closeSheet()
     document.querySelectorAll('[data-reimb-done]').forEach(b => {
-      b.onclick = () => { if (!sameOwner()) return; try { set(Number(b.getAttribute('data-reimb-done')), { status: 'done', received: null }); reopen() } catch (e) { window.UI.toast(e.message) } }
+      b.onclick = () => { set(Number(b.getAttribute('data-reimb-done')), { status: 'done', received: null }); reopen() }
     })
     document.querySelectorAll('[data-reimb-undo]').forEach(b => {
-      b.onclick = () => { if (!sameOwner()) return; try { set(Number(b.getAttribute('data-reimb-undo')), { status: 'pending', received: 0 }); reopen() } catch (e) { window.UI.toast(e.message) } }
+      b.onclick = () => { set(Number(b.getAttribute('data-reimb-undo')), { status: 'pending', received: 0 }); reopen() }
     })
     document.querySelectorAll('[data-reimb-part]').forEach(b => {
-      b.onclick = () => {
-        if (!sameOwner()) return
+      b.onclick = async () => {
         const id = Number(b.getAttribute('data-reimb-part'))
         const item = box.items.find(x => x.t.id === id)
-        const max = item ? shownAmount(F.toCents(item.t.amount)) : ''
-        const v = prompt('这次收到多少（元）？剩余部分仍显示为待报销。\n本笔金额：¥' + max, '')
+        const max = item ? F.yuan(F.toCents(item.t.amount)) : ''
+        const v = await window.UI.askText('这次收到多少（元）？剩余部分仍显示为待报销。\n本笔金额：¥' + max, '')
         if (v == null) return
-        if (!sameOwner()) return
-        const yuan = Number(String(v).trim())
+        const yuan = Number(String(v).replace(/[^\d.]/g, ''))
+        if (!(yuan > 0)) { window.UI.toast('请输入大于 0 的金额'); return }
         const cents = F.toCents(yuan)
-        if (!Number.isSafeInteger(cents) || cents <= 0) { window.UI.toast('请输入有效且大于 0 的金额'); return }
         const total = item ? F.toCents(item.t.amount) : 0
-        if (!(total > 0)) return
-        /* 输入的是本次到账金额，覆盖层保存累计已收；再次打开面板也不能丢掉前次回款。 */
-        try {
-          const previous = Math.max(0, Number((get(id) || {}).received) || 0)
-          if (cents > total - previous) { window.UI.toast('本次金额超过剩余待收 ¥' + shownAmount(Math.max(0, total - previous))); return }
-          const received = previous + cents
-          set(id, { status: received >= total ? 'done' : 'partial', received })
-          reopen()
-        } catch (e) { window.UI.toast(e.message || '保存失败，请检查本机存储') }
+        set(id, { status: cents >= total ? 'done' : 'partial', received: cents })
+        reopen()
       }
     })
   }
@@ -220,5 +182,3 @@
     get, set, clear, statusOf, outstandingCents, ageDays, list, summary, openPanel, chipsHtml, STATUS_LABEL,
   }
 })()
-
-

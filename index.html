@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f4f5f7">
 <meta name="description" content="拾光记账 · 随手记收支，看清预算与结余。支持本机记账、图片凭证和账号云端同步。">
 <!-- 小程序 web-view / 微信内置浏览器：禁止把数字串识别成电话号码，避免误弹拨号 -->
@@ -22,10 +22,15 @@
      （https://beacon.cdn.qq.com/sdk/…/beacon_web.min.js）。它慢的时候会阻塞
      HTML 解析，页面停在纯白（评审实测 9 秒，readyState=interactive 但 body 为空）。
      那个脚本不归我们管，改不了 async/defer、也没法挪到隐私同意之后，
-     所以在它前面先装一个看门狗：3 秒还没进主应用就把「正在加载」骨架换上。
+     所以在它前面先装一个看门狗：还没进主应用就把「正在加载」骨架换上。
      解析被阻塞时定时器照样会触发，所以这个兜底真的能生效。
      app.js 启动成功后调 window.__sgBootClear() 把它撤掉。
-     样式内联在这里而不是 app.css：兜底必须不依赖任何额外请求。 -->
+     样式内联在这里而不是 app.css：兜底必须不依赖任何额外请求。
+
+     延迟从 3000ms 收到 800ms（v1.24，按线上实测调）：
+     线上首访要传 507KB、平台又不做压缩，慢网下 boot 本来就要好几秒，
+     原来那 3 秒等于「先白屏 3 秒、再显示正在加载」，白等一趟。
+     正常网络 app 在 300–500ms 内就 boot 完并撤掉骨架，800ms 不会闪。 -->
 <style>
 #bootFallback{position:fixed;inset:0;z-index:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#f4f5f7;font:14px/1.5 system-ui,-apple-system,"PingFang SC",sans-serif;color:#7c8598;text-align:center;padding:24px}
 #bootFallback b{font-size:17px;color:#2b3242;font-weight:600}
@@ -43,7 +48,7 @@ html[data-theme="dark"] #bootFallback i{border-color:#2b303a;border-top-color:#6
     d.id = 'bootFallback'
     d.innerHTML = '<i></i><b>拾光记账</b><span>正在加载，网络慢的话再等一下…</span>'
     document.documentElement.appendChild(d)
-  }, 3000)
+  }, 800)
   window.__sgBootClear = function () {
     window.__sgBooted = true
     clearTimeout(t)
@@ -207,26 +212,23 @@ html[data-theme="dark"] #bootFallback i{border-color:#2b303a;border-top-color:#6
 
 <script defer src="js/vendor/workbuddy-cloud-sdk.js"></script>
 <script defer src="js/config.js"></script>
-<script defer src="js/license.js"></script>
-<script defer src="js/diag.js"></script>
-<script defer src="js/env.js"></script>
-<script defer src="js/cloud.js"></script>
-<script defer src="js/format.js"></script>
-<script defer src="js/idb.js"></script>
-<script defer src="js/overlay.js"></script>
-<script defer src="js/store.js"></script>
-<script defer src="js/guest-store.js"></script>
-<script defer src="js/db.js"></script>
-<script defer src="js/sync.js"></script>
-<script defer src="js/lazy.js"></script>
+<script defer src="js/env.min.js"></script>
+<script defer src="js/cloud.min.js"></script>
+<script defer src="js/format.min.js"></script>
+<script defer src="js/idb.min.js"></script>
+<script defer src="js/store.min.js"></script>
+<script defer src="js/guest-store.min.js"></script>
+<script defer src="js/db.min.js"></script>
+<script defer src="js/sync.min.js"></script>
+<script defer src="js/lazy.min.js"></script>
 <!-- papaparse / csv 不占首屏：仅在点「导入 CSV / 导出 CSV」时由 Lazy.csv() 按需加载，
      逾期占用约 9.7KB(gzip) 首屏预算，已改为懒加载（SW 预缓存，断网可用） -->
 <!-- 以下模块不占首屏关键路径，由 js/lazy.js 空闲预取，用到时再等它就绪：
      smart 规则引擎/AI 转发 · charts 统计图表 · wealth 借贷/信用卡/预算/对账 · insight 报表/出图
      · share 共享账本（#sg= 会提前拉） · vault 加密备份 · sync-sheet 数据与同步面板
      · ai AI 记账 · ask AI 问账 · migrate 游客数据迁移 -->
-<script defer src="js/ui.js"></script>
-<script defer src="js/product.js"></script>
-<script defer src="js/app.js"></script>
+<script defer src="js/ui.min.js"></script>
+<script defer src="js/product.min.js"></script>
+<script defer src="js/app.min.js"></script>
 </body>
 </html>

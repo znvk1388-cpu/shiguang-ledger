@@ -12,6 +12,13 @@ window.Wealth = (function () {
   const RECON_LOG = 'ledger10_recon_log'      /* [{ accountId, at, from, to }] */
   const AUTOBUDGET = 'ledger10_autobudget'    /* { month|week|year: { on, mode, amount } } */
 
+  /* 按钮防重：异步保存期间禁用，结束（含失败）恢复 —— 防连点重复写库 */
+  async function guardBtn(btn, fn) {
+    if (!btn || btn.disabled) return undefined
+    btn.disabled = true
+    try { return await fn() } finally { btn.disabled = false }
+  }
+
   const LOAN_IN = 'loan_in'    /* 我欠别人（负债） */
   const LOAN_OUT = 'loan_out'  /* 别人欠我（债权） */
 
@@ -112,7 +119,7 @@ window.Wealth = (function () {
     document.querySelectorAll('#sheet [data-ddel]').forEach(b =>
       b.addEventListener('click', async () => {
         const id = Number(b.getAttribute('data-ddel'))
-        if (!(await confirmSheet({ title: '删除借贷', danger: true, okText: '删除', body: '删除这笔借贷？相关转账记录会保留在账目里，需要的话请到明细里单独处理。' }))) return
+        if (!await window.UI.confirm('删除这笔借贷？相关转账记录会保留在账目里，需要的话请到明细里单独处理。')) return
         try {
           await S.deleteAccount(id)
           clearDebtMeta(id)
@@ -152,7 +159,7 @@ window.Wealth = (function () {
       })
     })
     document.getElementById('deClose').addEventListener('click', U().closeSheet)
-    document.getElementById('deSave').addEventListener('click', async () => {
+    document.getElementById('deSave').addEventListener('click', () => guardBtn(document.getElementById('deSave'), async () => {
       const name = document.getElementById('deName').value.trim()
       const err = document.getElementById('deErr')
       if (!name) { err.textContent = '请填写对方或事由'; return }
@@ -179,7 +186,7 @@ window.Wealth = (function () {
         openDebtSheet()
         window.App.refresh()
       } catch (e) { err.textContent = '保存失败：' + (e.message || '') }
-    })
+    }))
   }
 
   /* mode: 'repay' 还款/收回 | 'add' 追加借入/借出 */
@@ -216,7 +223,7 @@ window.Wealth = (function () {
       })
     })
     document.getElementById('dfClose').addEventListener('click', U().closeSheet)
-    document.getElementById('dfSave').addEventListener('click', async () => {
+    document.getElementById('dfSave').addEventListener('click', () => guardBtn(document.getElementById('dfSave'), async () => {
       const amt = Number(document.getElementById('dfAmt').value)
       const err = document.getElementById('dfErr')
       if (!amt || amt <= 0) { err.textContent = '请输入大于 0 的金额'; return }
@@ -244,7 +251,7 @@ window.Wealth = (function () {
         openDebtSheet()
         window.App.refresh()
       } catch (e) { err.textContent = '保存失败：' + (e.message || '') }
-    })
+    }))
   }
 
   /* ================= 二、账户对账 ================= */
@@ -253,57 +260,41 @@ window.Wealth = (function () {
     const row = balances.find(b => b.account.id === accountId)
     if (!row) return
     const a = row.account
-    const currency = a.currency || 'CNY'
-    const fmtAmount = cents => F.escapeHtml(F.moneySym(cents, F.currencySym(currency)))
-    const originalInitial = F.toCents(a.initial_balance)
-    const target = { mode: S.mode, uid: S.state && S.state.uid, sourceId: S.state && S.state.sourceId }
-    const sameTarget = () => S.mode === target.mode && (S.state && S.state.uid) === target.uid &&
-      (S.state && S.state.sourceId) === target.sourceId
     const log = readJson(RECON_LOG, []).filter(x => x.accountId === accountId).slice(-5).reverse()
 
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">对账 · ' + F.escapeHtml(a.name) + '</span><button id="rcClose" class="btn sm line">关闭</button></div>' +
       '<div class="card" style="background:var(--brand-soft);box-shadow:none">' +
       '<div class="small muted">当前账面余额</div>' +
-      '<div class="num" style="font-size:26px;font-weight:800">' + fmtAmount(row.balance) + ' <span class="small">' + F.escapeHtml(currency) + '</span></div>' +
+      '<div class="num" style="font-size:26px;font-weight:800">' + F.money(row.balance) + '</div>' +
       '</div>' +
-      '<div class="field"><label for="rcReal">实际余额（' + F.escapeHtml(currency) + '）</label><input id="rcReal" class="input num" type="number" step="0.01" inputmode="decimal" aria-describedby="rcHint" placeholder="填入银行卡 / 钱包里的真实金额"></div>' +
-      '<div class="small muted" id="rcHint" style="margin:-4px 0 12px">差额会写进期初余额并影响历史余额，请先检查漏记或重复账目。</div>' +
-      '<div class="err" id="rcErr" role="alert"></div>' +
+      '<div class="field"><label>实际余额（元）</label><input id="rcReal" class="input num" type="number" step="0.01" inputmode="decimal" placeholder="填入银行卡 / 钱包里的真实金额"></div>' +
+      '<div class="small muted" id="rcHint" style="margin:-4px 0 12px">差额会写进期初余额，不产生虚假的收支记录。</div>' +
+      '<div class="err" id="rcErr"></div>' +
       '<button class="btn block" id="rcSave">校准余额</button>' +
       (log.length ? '<div class="divider">最近校准</div>' + log.map(x =>
         '<div class="kv"><span>' + F.escapeHtml(x.at.slice(0, 16).replace('T', ' ')) + '</span>' +
-        '<span class="num small">' + fmtAmount(x.from) + ' → ' + fmtAmount(x.to) + '</span></div>').join('') : '')
+        '<span class="num small">¥' + F.yuan(x.from) + ' → ¥' + F.yuan(x.to) + '</span></div>').join('') : '')
     )
     const inp = document.getElementById('rcReal')
     inp.addEventListener('input', () => {
       const v = inp.value.trim()
       const hint = document.getElementById('rcHint')
-      if (v === '') { hint.textContent = '差额会写进期初余额并影响历史余额，请先检查漏记或重复账目。'; return }
+      if (v === '') { hint.textContent = '差额会写进期初余额，不产生虚假的收支记录。'; return }
       const diff = F.toCents(Number(v)) - row.balance
       hint.innerHTML = diff === 0 ? '和账面一致，无需调整 ' + ic('check') + ''
-        : '差额 <b class="num">' + (diff > 0 ? '+' : '-') + fmtAmount(Math.abs(diff)) + '</b>，将写入期初余额并影响历史余额'
+        : '差额 <b class="num">' + (diff > 0 ? '+' : '') + F.money(Math.abs(diff)) + '</b>，将写入期初余额'
     })
     document.getElementById('rcClose').addEventListener('click', U().closeSheet)
-    document.getElementById('rcSave').addEventListener('click', async () => {
+    document.getElementById('rcSave').addEventListener('click', () => guardBtn(document.getElementById('rcSave'), async () => {
       const v = document.getElementById('rcReal').value.trim()
       const err = document.getElementById('rcErr')
       if (v === '') { err.textContent = '请填写实际余额'; return }
-      if (!Number.isFinite(Number(v))) { err.textContent = '请输入有效余额'; return }
       const real = F.toCents(Number(v))
       const diff = real - row.balance
       if (diff === 0) { U().closeSheet(); U().toast('账面一致，无需调整'); return }
-      const button = document.getElementById('rcSave')
-      button.disabled = true
       try {
-        const current = (await S.accountBalances()).find(b => String(b.account.id) === String(a.id))
-        if (!sameTarget() || !current || current.balance !== row.balance || F.toCents(current.account.initial_balance) !== originalInitial ||
-            (current.account.currency || 'CNY') !== currency) {
-          err.textContent = '账户余额或信息已变化，请关闭后重新对账。'
-          return
-        }
-        if (!(await confirmSheet({ title: '校准期初余额', danger: true, okText: '校准', body: '将修改期初余额并影响历史余额。请先检查漏记或重复账目，确定继续校准？' }))) return
-        const newInit = originalInitial + diff
+        const newInit = F.toCents(a.initial_balance) + diff
         await S.updateAccount(a.id, { initial_balance: newInit / 100 })
         const lg = readJson(RECON_LOG, [])
         lg.push({ accountId: a.id, at: new Date().toISOString(), from: row.balance, to: real })
@@ -312,8 +303,7 @@ window.Wealth = (function () {
         U().toast('已校准，账面与实际一致')
         window.App.refresh()
       } catch (e) { err.textContent = '校准失败：' + (e.message || '') }
-      finally { button.disabled = false }
-    })
+    }))
   }
 
   /* ================= 三、预算增强（月 / 周 / 年 + 自动预算） ================= */
@@ -393,6 +383,7 @@ window.Wealth = (function () {
   }
 
   async function openBudgetCenter() {
+    if (!U().requireBudgetBook(openBudgetCenter)) return
     const cfg = autoConfig()
     const today = new Date()
     const cards = []
@@ -621,7 +612,7 @@ window.Wealth = (function () {
       window.App.refresh()
     })
     document.getElementById('ceClear').addEventListener('click', async () => {
-      if (!(await confirmSheet({ title: '清除卡片信息', danger: true, okText: '清除', body: '清除这张卡的额度与账单日信息？（账目不受影响）' }))) return
+      if (!await window.UI.confirm('清除这张卡的额度与账单日信息？（账目不受影响）')) return
       clearCardMeta(accountId)
       U().closeSheet()
       U().toast('已清除')
@@ -661,7 +652,7 @@ window.Wealth = (function () {
       })
     })
     document.getElementById('cpClose').addEventListener('click', U().closeSheet)
-    document.getElementById('cpSave').addEventListener('click', async () => {
+    document.getElementById('cpSave').addEventListener('click', () => guardBtn(document.getElementById('cpSave'), async () => {
       const amt = Number(document.getElementById('cpAmt').value)
       const err = document.getElementById('cpErr')
       if (!amt || amt <= 0) { err.textContent = '请输入大于 0 的金额'; return }
@@ -678,7 +669,7 @@ window.Wealth = (function () {
         openCardSheet()
         window.App.refresh()
       } catch (e) { err.textContent = '保存失败：' + (e.message || '') }
-    })
+    }))
   }
 
   /* ---- 信封预算（从 ui.js 搬来：首屏 gzip 不允许它留在关键路径） ---- */
@@ -717,13 +708,7 @@ window.Wealth = (function () {
   }
 
   async function openCategoryBudget() {
-    const budgetMode = S.mode
-    const budgetOwner = budgetMode === 'cloud' ? S.state && S.state.uid : S.state && S.state.sourceId
-    const budgetBook = S.currentBookId && S.currentBookId()
-    const budgetActive = () => !!budgetOwner && S.mode === budgetMode &&
-      (budgetMode === 'cloud' ? S.state && S.state.uid : S.state && S.state.sourceId) === budgetOwner &&
-      (!S.currentBookId || S.currentBookId() === budgetBook)
-    if (!budgetActive()) { toast('无法确认账本身份，请重新打开预算页'); return }
+    if (!U().requireBudgetBook(openCategoryBudget)) return
     const now = new Date()
     const monthKey = F.monthKey(now)
     const from = F.iso(F.monthStart(now.getFullYear(), now.getMonth() + 1))
@@ -736,7 +721,6 @@ window.Wealth = (function () {
       S.categorySummary(from, to, 'expense').catch(() => []),
       S.categorySummary(pFrom, pTo, 'expense').catch(() => []),
     ])
-    if (!budgetActive()) { toast('账本已切换，请重新打开预算页'); return }
     const spentMap = rootSpent(cats)
     const pSpentMap = rootSpent(pCats)
     const roots = S.rootCategories('expense')
@@ -797,70 +781,32 @@ window.Wealth = (function () {
       '<div class="divider">分类额度</div>' +
       '<div class="small muted" style="margin-bottom:10px">留空=不限制。点 <b>↻</b> 让该分类上月结余滚入本月（超支则从本月扣）。</div>' +
       rows +
-      '<div class="err" id="cbErr" role="alert"></div><button class="btn block" id="cbSave">保存分类额度</button>'
+      '<button class="btn block" id="cbSave">保存分类额度</button>'
     )
-    let savingBudgets = false
-    let budgetWriteInProgress = false
-    $('#cbClose').addEventListener('click', () => { if (!budgetWriteInProgress) closeSheet() })
-    $('#cbTotal').addEventListener('click', () => { if (!budgetWriteInProgress) window.UI.openMonthBudget(window.App.state) })
+    $('#cbClose').addEventListener('click', closeSheet)
+    $('#cbTotal').addEventListener('click', () => window.UI.openMonthBudget(window.App.state))
     const moveBtn = $('#cbMove')
-    if (moveBtn) moveBtn.addEventListener('click', () => { if (!budgetWriteInProgress) openBudgetMove(monthKey, roots, spentMap, total, assigned) })
+    if (moveBtn) moveBtn.addEventListener('click', () => openBudgetMove(monthKey, roots, spentMap, total, assigned))
     $$('#sheet [data-roll]').forEach(b => {
       b.addEventListener('click', () => {
-        if (budgetWriteInProgress) return
         const id = Number(b.getAttribute('data-roll'))
         setRoll(id, !rollMap()[id])
         openCategoryBudget()
       })
     })
-    const baseline = Object.fromEntries(roots.map(c => [String(c.id), baseOf(c)]))
-    $('#cbSave').addEventListener('click', async () => {
-      if (savingBudgets) return
-      const saveButton = $('#cbSave'), errorBox = $('#cbErr')
+    $('#cbSave').addEventListener('click', () => guardBtn($('#cbSave'), async () => {
       const inputs = $$('#sheet [data-catbudget]')
-      if (!budgetActive()) { errorBox.textContent = '账本已切换，请重新打开预算页'; return }
-      const values = inputs.map(inp => ({ id: Number(inp.getAttribute('data-catbudget')), value: inp.value.trim() }))
-      if (values.some(x => x.value !== '' && (!Number.isFinite(Number(x.value)) || Number(x.value) < 0))) {
-        errorBox.textContent = '请输入有效且不小于 0 的预算金额'; return
-      }
-      const changes = values.filter(x => F.toCents(x.value === '' ? 0 : Number(x.value)) !== baseline[String(x.id)])
-      if (!changes.length) { toast('分类额度没有变化'); return }
-      savingBudgets = true
-      budgetWriteInProgress = true
-      saveButton.disabled = true
-      const controls = [$('#cbClose'), $('#cbTotal'), moveBtn, ...inputs, ...$$('#sheet [data-roll]')].filter(Boolean)
-      controls.forEach(control => { control.disabled = true })
-      const mask = $('#mask')
-      const blockMask = e => { e.preventDefault(); e.stopImmediatePropagation() }
-      const blockEscape = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation() } }
-      if (mask) mask.addEventListener('click', blockMask, true)
-      if (document.addEventListener) document.addEventListener('keydown', blockEscape, true)
-      let done = 0, current = null
       try {
-        for (const change of changes) {
-          if (!budgetActive()) throw new Error('账本已切换')
-          current = change
-          await S.setBudget(monthKey, change.id, change.value === '' ? 0 : Number(change.value))
-          if (!budgetActive()) throw new Error('账本已切换')
-          done++
-          current = null
+        for (const inp of inputs) {
+          const cid = Number(inp.getAttribute('data-catbudget'))
+          const v = inp.value.trim()
+          await S.setBudget(monthKey, cid, v === '' ? 0 : Number(v))
         }
-        budgetWriteInProgress = false
-        if ($('#cbSave') === saveButton) closeSheet()
+        closeSheet()
         toast('分类额度已保存')
         window.App.refresh()
-      } catch (e) {
-        const name = current && roots.find(c => c.id === current.id)
-        const message = '已确认保存 ' + done + ' 项；' + (current ? '「' + (name ? name.name : '当前分类') + '」结果待核对，' : '') + '后续项目未保存。请先核对预算与同步状态，再重新打开调整。'
-        errorBox.textContent = message
-        if ($('#cbErr') !== errorBox) toast(message)
-      } finally {
-        budgetWriteInProgress = false
-        controls.forEach(control => { control.disabled = false })
-        if (mask) mask.removeEventListener('click', blockMask, true)
-        if (document.removeEventListener) document.removeEventListener('keydown', blockEscape, true)
-      }
-    })
+      } catch (e) { toast('保存失败') }
+    }))
   }
 
   /* 分类之间挪钱：Actual 的「roll with the punches」——
@@ -874,24 +820,21 @@ window.Wealth = (function () {
     }).join('')
     openSheet(
       '<div class="sheet-head"><span class="sheet-title">挪钱</span><button id="bmClose" class="btn sm line">关闭</button></div>' +
-      '<div class="small muted" style="margin-bottom:12px">从「未分配」额度分配给分类，总预算不变。分类之间调整请返回预算页核对并分别修改。</div>' +
+      '<div class="small muted" style="margin-bottom:12px">从「未分配」或某个分类挪额度给另一个分类，总预算不变。</div>' +
       '<div class="field"><label>从哪来</label><select id="bmFrom" class="select">' +
-      '<option value="0">未分配额度（¥' + F.yuan(Math.max(0, total - assigned)) + '）</option></select></div>' +
+      '<option value="0">未分配额度（¥' + F.yuan(Math.max(0, total - assigned)) + '）</option>' + opts(0) + '</select></div>' +
       '<div class="field"><label>给谁</label><select id="bmTo" class="select">' + opts(0) + '</select></div>' +
       '<div class="field"><label>金额（元）</label><input id="bmAmt" class="input num" type="number" min="1" step="1" inputmode="decimal" placeholder="100"></div>' +
       '<div class="err" id="bmErr"></div><button class="btn block" id="bmSave">确认挪动</button>'
     )
     $('#bmClose').addEventListener('click', closeSheet)
-    let submitting = false
-    $('#bmSave').addEventListener('click', async () => {
-      if (submitting) return
+    $('#bmSave').addEventListener('click', () => guardBtn($('#bmSave'), async () => {
       const err = $('#bmErr')
       const fromId = Number($('#bmFrom').value)
       const toId = Number($('#bmTo').value)
       const amt = Number($('#bmAmt').value)
       if (!(amt > 0)) { err.textContent = '请输入大于 0 的金额'; return }
       if (fromId === toId) { err.textContent = '来源和目标不能是同一个分类'; return }
-      if (fromId) { err.textContent = '分类之间请返回预算页核对并分别调整，暂不支持直接挪动。'; return }
       const cents = F.toCents(amt)
       const cur = id => { const b = S.budgetOf(monthKey, id); return b != null ? F.toCents(b) : 0 }
       if (fromId) {
@@ -900,15 +843,14 @@ window.Wealth = (function () {
       } else if (cents > total - assigned) {
         err.textContent = '未分配只剩 ¥' + F.yuan(Math.max(0, total - assigned)); return
       }
-      submitting = true
-      $('#bmSave').disabled = true
       try {
+        if (fromId) await S.setBudget(monthKey, fromId, (cur(fromId) - cents) / 100)
         await S.setBudget(monthKey, toId, (cur(toId) + cents) / 100)
         closeSheet()
         toast('已挪动 ¥' + F.yuan(cents))
         window.App.refresh()
-      } catch (e) { err.textContent = '保存结果待核实，请先检查同步状态并核对分类预算，再决定是否重新操作。' }
-    })
+      } catch (e) { err.textContent = '挪动失败，请重试' }
+    }))
   }
 
   /* ---------- 未来 30 天预测（v4 建议 3.2 / PocketSmith forecast 轻量版） ----------
@@ -924,10 +866,6 @@ window.Wealth = (function () {
     const items = []
     let inflow = 0
     let outflow = 0
-    const accounts = {}
-    S.allAccounts().forEach(a => { accounts[a.id] = a })
-    const isCash = a => !!a && !isCredit(a) && !isDebtAccount(a)
-    const baseAmount = (cents, a) => F.toBase(cents, (a && a.currency) || 'CNY')
     try {
       const rules = await S.listRecurring()
       ;(rules || []).forEach(r => {
@@ -938,31 +876,15 @@ window.Wealth = (function () {
         while (due && guard++ < 60) {
           const d = F.ymdLocal(due)
           if (d >= end) break
-          const amount = F.toCents(r.amount)
-          const fromAccount = accounts[r.account_id]
-          const toAccount = accounts[r.to_account_id]
-          let cents = baseAmount(amount, fromAccount)
-          let cashDelta = 0
-          if (r.txn_type === 'transfer') {
-            /* 现金账户互转不改变现金总额；还信用卡/借贷则按现金一侧的币种折算。 */
-            if (isCash(fromAccount) && !isCash(toAccount)) cashDelta = -cents
-            else if (!isCash(fromAccount) && isCash(toAccount)) {
-              cents = baseAmount(amount, toAccount)
-              cashDelta = cents
-            }
-          } else if (isCash(fromAccount)) {
-            if (r.txn_type === 'income') cashDelta = cents
-            else if (r.txn_type === 'expense') cashDelta = -cents
-          }
+          const cents = F.toCents(r.amount)
           const name = r.note || (r.category_id ? S.categoryName(r.category_id) : (window.TXN_TYPE_LABEL[r.txn_type] || '周期账目'))
           items.push({
             date: due, name: name, cents: cents,
-            dir: cashDelta > 0 ? 'in' : cashDelta < 0 ? 'out' : 'neutral',
-            txnType: r.txn_type,
+            dir: r.txn_type === 'income' ? 'in' : 'out',
             late: d < today,
           })
-          if (cashDelta > 0) inflow += cashDelta
-          else if (cashDelta < 0) outflow -= cashDelta
+          if (r.txn_type === 'income') inflow += cents
+          else outflow += cents
           if (r.freq === 'daily' || r.freq === 'weekly') due = F.nextDue(due, String(r.start_date).slice(0, 10), r.freq)
           else break
         }
@@ -975,8 +897,8 @@ window.Wealth = (function () {
       const bal = await S.accountBalances()
       ;(bal || []).forEach(b => {
         const a = b.account || {}
-        if (!isCash(a)) return
-        cash += baseAmount(Number(b.balance) || 0, a)
+        if (a.kind === 'credit' || isDebtAccount(a)) return
+        cash += Number(b.balance) || 0   /* accountBalances() 的 balance 已经是「分」 */
       })
     } catch (e) { /* 余额读不到就给 0，预测只显示收支差 */ }
     return { items, inflow, outflow, cash, end, span }
@@ -984,7 +906,6 @@ window.Wealth = (function () {
 
   async function openForecast() {
     const st = window.App.state
-    const sym = esc(F.currencySym(F.baseCurrency()))
     const today = new Date()
     const monthKey = F.monthKey(new Date(today.getFullYear(), today.getMonth(), 1))
     const bud = S.budgetOf(monthKey, null)
@@ -1012,9 +933,9 @@ window.Wealth = (function () {
 
     const dailyBlock = total > 0
       ? '<div class="fc-daily"><div class="k">今天还能花</div>' +
-        '<div class="v num' + (daily < 0 ? ' over' : '') + '">' + sym + F.yuan(Math.max(daily, 0)) + '</div>' +
+        '<div class="v num' + (daily < 0 ? ' over' : '') + '">¥' + F.yuan(Math.max(daily, 0)) + '</div>' +
         '<div class="small muted">本月还剩 ' + daysLeft + ' 天 · 已用 ' + Math.round(spent / total * 100) + '%' +
-        (monthOut > 0 ? ' · 已排期现金流出 ' + sym + F.yuan(monthOut) : '') + '</div></div>'
+        (monthOut > 0 ? ' · 已排期固定支出 ¥' + F.yuan(monthOut) : '') + '</div></div>'
       : '<div class="fc-daily"><div class="k">还没设本月预算</div>' +
         '<div class="small muted">设了预算才能算出「今天还能花多少」</div>' +
         '<button class="btn sm line" id="fcSetBudget" style="margin-top:8px">设预算</button></div>'
@@ -1035,23 +956,19 @@ window.Wealth = (function () {
           const rel = diff < 0 ? '逾期 ' + Math.abs(diff) + ' 天' : diff === 0 ? '今天' : diff === 1 ? '明天' : diff + ' 天后'
           list += '<div class="fc-day">' + it.date.slice(5) + ' 周' + wd + ' · ' + rel + '</div>'
         }
-        const label = it.dir === 'neutral' ? '现金总额不变'
-          : it.txnType === 'transfer' ? (it.dir === 'in' ? '转入现金' : '转出现金')
-          : it.dir === 'in' ? '收入' : '支出'
-        const sign = it.dir === 'in' ? '+' : it.dir === 'out' ? '−' : '⇄'
         list += '<div class="list-item fc-row"><div class="ico">' + (it.dir === 'in' ? '💰' : ic('repeat')) + '</div>' +
           '<div class="grow" style="min-width:0"><div class="ellipsis">' + esc(it.name) + '</div>' +
-          '<div class="small muted">' + label + (it.late ? ' · 已到期未补记' : '') + '</div></div>' +
-          '<span class="num ' + (it.dir === 'neutral' ? 'muted' : it.dir) + '" style="flex:none">' +
-          sign + sym + F.yuan(it.cents) + '</span></div>'
+          '<div class="small muted">' + (it.dir === 'in' ? '收入' : '支出') + (it.late ? ' · 已到期未补记' : '') + '</div></div>' +
+          '<span class="num ' + (it.dir === 'in' ? 'in' : 'out') + '" style="flex:none">' +
+          (it.dir === 'in' ? '+' : '−') + '¥' + F.yuan(it.cents) + '</span></div>'
       })
     }
 
     const foot = '<div class="fc-sum">' +
-      '<div class="between"><span>预计现金流入</span><span class="num in">+' + sym + F.yuan(fc.inflow) + '</span></div>' +
-      '<div class="between"><span>预计现金流出</span><span class="num out">−' + sym + F.yuan(fc.outflow) + '</span></div>' +
-      '<div class="between fc-total"><span>30 天后余额</span><span class="num">' + sym + F.yuan(projBalance) + '</span></div>' +
-      '<div class="tiny muted" style="margin-top:6px">按当前可用现金 ' + sym + F.yuan(fc.cash) + ' 加上周期账目推算，不含临时消费。</div>' +
+      '<div class="between"><span>预计收入</span><span class="num in">+' + F.yuan(fc.inflow) + '</span></div>' +
+      '<div class="between"><span>预计支出</span><span class="num out">−' + F.yuan(fc.outflow) + '</span></div>' +
+      '<div class="between fc-total"><span>30 天后余额</span><span class="num">¥' + F.yuan(projBalance) + '</span></div>' +
+      '<div class="tiny muted" style="margin-top:6px">按当前账户余额 ¥' + F.yuan(fc.cash) + ' 加上周期账目推算，不含临时消费。</div>' +
       '</div>'
 
     /* 样式随弹层一起注入：这块只在这个面板里用，放 app.css 会白占首屏 gzip 预算 */
@@ -1491,7 +1408,7 @@ window.Wealth = (function () {
     needLine()
 
     $('#gClose').addEventListener('click', closeSheet)
-    $('#gSave').addEventListener('click', async () => {
+    $('#gSave').addEventListener('click', () => guardBtn($('#gSave'), async () => {
       const name = $('#gName').value.trim()
       const target = Number($('#gTarget').value)
       if (!name) { $('#gErr').textContent = '请填写目标名称'; return }
@@ -1523,7 +1440,7 @@ window.Wealth = (function () {
         toast(g ? '目标已更新' : '目标已创建')
         window.App.renderTab()
       } catch (e) { $('#gErr').textContent = '保存失败：' + (e.message || '') }
-    })
+    }))
   }
 
   return {
@@ -1535,5 +1452,3 @@ window.Wealth = (function () {
     openForecast, forecastData, openGoalEditor, openDebtPlan, debtItems, planSim, openBudgetCalendar,
   }
 })()
-
-

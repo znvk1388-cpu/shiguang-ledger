@@ -11,7 +11,7 @@
      加密后放到 shared/<ownerUid>/ledger10/<sid>.json；
    - 家人凭共享码下载、解密、按「账本 + 分类 + 账户」名称对齐后合并进自己
      的账目（按指纹去重，可反复刷新）。
-   新共享使用 SG2，密钥与文件名独立；SG1 仅为兼容旧共享保留。
+   因为是加密的，即使别人能列出 shared 目录，也只能看到密文。
    只有登录用户能用；游客模式给出「需先登录」提示。
    --------------------------------------------------------------- */
 window.Share = (function () {
@@ -24,6 +24,7 @@ window.Share = (function () {
   const SEEN_KEY = 'ledger10_share_seen'   /* 已合并过的交易指纹，防重复导入 */
   const SEEN_MAX = 8000
   const REL_DIR = 'ledger10'
+  const CODE_VER = 'SG1'
   const ITER = 150000
 
   /* ---------------- 小工具 ---------------- */
@@ -63,51 +64,50 @@ window.Share = (function () {
   }
 
   /* ---------------- 共享码 ---------------- */
-  /* SG2 的 secret 仅在共享码中传递，绝不进入对象路径。 */
-  function buildCode(uid, sid, secret) { return (secret ? 'SG2-' : 'SG1-') + uid + '-' + sid + (secret ? '-' + secret : '') }
+  /* 格式：SG2-<ownerUid>-<sid>-<secret>。
+     ownerUid 决定存储路径；sid 是文件名；secret 是发布时随机生成的真正密钥材料。
+     以前密钥完全由 sid 推导（sid 就是码里那 12 个字符），等于「谁看到码谁永久能解」，
+     且码一转发就再也收不回来。现在 secret 独立随机，可以「重新生成共享码」让旧码立刻失效。
+     老码 SG1-<uid>-<sid> 仍然能解析（密钥退回由 sid 推导），保证已发出去的码不失效。 */
+  function buildCode(uid, sid, secret) {
+    return secret ? 'SG2-' + uid + '-' + sid + '-' + secret : CODE_VER + '-' + uid + '-' + sid
+  }
   function parseCode(raw) {
     const s = String(raw || '').trim().replace(/\s+/g, '')
     if (!s) return null
-    const modern = /^SG2-(.+)-([a-z0-9]{8,32})-([a-f0-9]{64})$/i.exec(s)
-    if (modern) return { uid: modern[1], sid: modern[2].toLowerCase(), secret: modern[3].toLowerCase(), version: 2 }
-    const m = /^SG1-(.+)-([a-z0-9]{8,32})$/i.exec(s)
-    if (!m) return null
-    return { uid: m[1], sid: m[2].toLowerCase(), version: 1 }
+    let m = /^SG2-(.+)-([a-z0-9]{8,32})-([a-z0-9]{8,32})$/i.exec(s)
+    if (m) return { ver: 2, uid: m[1], sid: m[2].toLowerCase(), secret: m[3].toLowerCase() }
+    m = /^SG1-(.+)-([a-z0-9]{8,32})$/i.exec(s)
+    if (m) return { ver: 1, uid: m[1], sid: m[2].toLowerCase(), secret: '' }
+    return null
   }
   function fmtCode(code) {
     const p = parseCode(code)
     if (!p) return code
-    return 'SG' + p.version + ' · ' + p.uid + ' · ' + p.sid + (p.secret ? ' · ' + p.secret : '')
+    return 'SG' + p.ver + ' · ' + p.uid + ' · ' + p.sid + (p.secret ? ' · ' + p.secret.slice(0, 4) + '…' : '')
   }
 
   /* ---------------- 加解密 ---------------- */
-  function deriveKey(sid) {
+  function deriveKey(sid, secret) {
     const enc = new TextEncoder()
-    return crypto.subtle.importKey('raw', enc.encode('ledger10|' + sid), 'PBKDF2', false, ['deriveKey'])
+    const pass = 'ledger10|' + sid + (secret ? '|' + secret : '')
+    const salt = 'share:' + sid + (secret ? '|' + secret : '')
+    return crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey'])
       .then(base => crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt: enc.encode('share:' + sid), iterations: ITER, hash: 'SHA-256' },
+        { name: 'PBKDF2', salt: enc.encode(salt), iterations: ITER, hash: 'SHA-256' },
         base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']))
   }
-  function secretKey(secret) {
-    if (!/^[a-f0-9]{64}$/.test(secret || '')) throw new Error('共享密钥无效')
-    const bytes = new Uint8Array(secret.match(/../g).map(x => parseInt(x, 16)))
-    return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
-  }
-  function newSecret() {
-    return Array.from(crypto.getRandomValues(new Uint8Array(32)), x => x.toString(16).padStart(2, '0')).join('')
-  }
   async function encryptJson(obj, sid, secret) {
-    const key = secret ? await secretKey(secret) : await deriveKey(sid)
+    const key = await deriveKey(sid, secret)
     const iv = crypto.getRandomValues(new Uint8Array(12))
     const data = new TextEncoder().encode(JSON.stringify(obj))
     const buf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, data)
-    return JSON.stringify({ v: secret ? 2 : 1, iv: b64url(iv), d: b64url(new Uint8Array(buf)) })
+    return JSON.stringify({ v: 1, iv: b64url(iv), d: b64url(new Uint8Array(buf)) })
   }
   async function decryptJson(text, sid, secret) {
     const box = JSON.parse(text)
     if (!box || !box.iv || !box.d) throw new Error('数据格式不正确')
-    if ((box.v === 2) !== !!secret || (box.v !== 1 && box.v !== 2)) throw new Error('共享码版本不匹配')
-    const key = secret ? await secretKey(secret) : await deriveKey(sid)
+    const key = await deriveKey(sid, secret)
     const plain = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: unb64url(box.iv) }, key, unb64url(box.d))
     return JSON.parse(new TextDecoder().decode(plain))
@@ -130,17 +130,7 @@ window.Share = (function () {
   function categoryPath(id) {
     const c = S().category(id)
     if (!c) return ''
-    const parts = [c.name]
-    const seen = new Set([String(c.id)])
-    let parentId = c.parent_id
-    while (parentId != null && !seen.has(String(parentId))) {
-      seen.add(String(parentId))
-      const parent = S().category(parentId)
-      if (!parent) break
-      parts.unshift(parent.name)
-      parentId = parent.parent_id
-    }
-    return parts.join('/')
+    return c.parent_id ? (S().categoryName(c.parent_id) + '/' + c.name) : c.name
   }
   /* 共享前预览：按当前选项算出「到底会发出去什么」，让用户在点上传前看清清单 */
   async function previewCounts(scope, opts) {
@@ -155,18 +145,13 @@ window.Share = (function () {
       if (t.to_account_id != null) used[String(t.to_account_id)] = 1
     })
     const all = S().allAccounts()
-    const allGoals = S().state.goals || S().listGoals()
     const goals = onlyBook
-      ? allGoals.filter(g => String(g.book_id || '') === String(bookId))
-      : allGoals
+      ? S().listGoals().filter(g => String(g.book_id || '') === String(bookId))
+      : S().listGoals()
     let budgets = S().state.budgets || []
     if (onlyBook) {
       if (!o.includeBudgets) budgets = []
-      else {
-        const usedCat = new Set(keep.map(t => String(t.category_id)))
-        budgets = budgets.filter(b => String(b.book_id || S().defaultBookId()) === String(bookId) &&
-          (b.category_id == null || usedCat.has(String(b.category_id))))
-      }
+      else budgets = budgets.filter(b => b.category_id == null || used[String(b.category_id)])
     }
     return {
       transactions: keep.length,
@@ -183,11 +168,7 @@ window.Share = (function () {
     const o = opts || {}
     const onlyBook = scope === 'book' && S().state.bookId != null
     const bookId = S().state.bookId
-    const result = await S().listTransactions({ limit: 100000, ignoreBook: true })
-    if (!result || !Array.isArray(result.rows) || (Number.isFinite(result.total) && result.total > result.rows.length)) {
-      throw new Error('账目读取不完整或数量过多，未生成快照')
-    }
-    const rows = result.rows
+    const rows = (await S().listTransactions({ limit: 100000, ignoreBook: true })).rows || []
     const keep = onlyBook ? rows.filter(t => String(t.book_id) === String(bookId)) : rows
     /* 账户按账本投影：只发这个账本的流水真正用到的账户 */
     let accs = S().allAccounts()
@@ -206,67 +187,52 @@ window.Share = (function () {
       ? S().books().filter(b => String(b.id) === String(bookId))
       : S().books()
     /* 目标按账本归属过滤 */
-    const allGoals = S().state.goals || S().listGoals()
     const goals = onlyBook
-      ? allGoals.filter(g => String(g.book_id || '') === String(bookId))
-      : allGoals
-    /* 预算按原账本投影，分类预算限当前流水出现过的分类。 */
+      ? S().listGoals().filter(g => String(g.book_id || '') === String(bookId))
+      : S().listGoals()
+    /* 预算没有 book_id：只发用户勾选的，且分类预算限本月历里出现过的分类 */
     let budgets = (S().state.budgets || [])
     if (onlyBook) {
       if (!o.includeBudgets) budgets = []
       else {
         const usedCat = {}
         keep.forEach(t => { if (t.category_id != null) usedCat[String(t.category_id)] = 1 })
-        budgets = budgets.filter(b => String(b.book_id || S().defaultBookId()) === String(bookId) &&
-          (b.category_id == null || usedCat[String(b.category_id)]))
+        budgets = budgets.filter(b => b.category_id == null || usedCat[String(b.category_id)])
       }
     }
-    const sourceId = S().mode === 'cloud' && S().state.uid
-      ? 'cloud:' + S().state.uid
-      : 'guest:' + (S().state.sourceId || (window.GuestStore && window.GuestStore.sourceId ? await window.GuestStore.sourceId() : 'legacy'))
     return {
-      v: 2,
-      sourceId: sourceId,
+      v: 1,
       at: new Date().toISOString(),
       label: label || '共享账本',
       scope: scope || 'all',
       /* 给解密方一个明示：这份快照含不含余额，别让「0 元」被误读成真没钱 */
       balances: withBal,
-      books: books.map(b => ({ id: b.id, name: b.name, icon: b.icon || '📒' })),
+      books: books.map(b => ({ name: b.name, icon: b.icon || '📒' })),
       accounts: accs.map(a => ({
-        id: a.id,
         name: a.name, kind: a.kind, icon: a.icon || '💰', color: a.color || '#2f6bff',
         currency: a.currency || 'CNY', initial_balance: withBal ? (Number(a.initial_balance) || 0) : 0,
       })),
       categories: (S().state.categories || []).map(c => ({
-        id: c.id, parent_id: c.parent_id || null,
         kind: c.kind, name: c.name, icon: c.icon || '', color: c.color || '',
         parent: c.parent_id ? S().categoryName(c.parent_id) : null,
       })),
       transactions: keep.map(t => ({
-        id: t.id, book_id: t.book_id || S().defaultBookId(),
-        account_id: t.account_id, to_account_id: t.to_account_id || null, category_id: t.category_id || null,
         date: F.isoLocal(t.occurred_at).slice(0, 16),
         type: t.txn_type,
         amount: Number(t.amount) || 0,
         book: t.book_id ? S().bookName(t.book_id) : '',
         account: t.account_id ? S().accountName(t.account_id) : '',
-        currency: (accs.find(a => String(a.id) === String(t.account_id)) || {}).currency || 'CNY',
         toAccount: t.to_account_id ? S().accountName(t.to_account_id) : '',
-        toCurrency: t.to_account_id ? ((accs.find(a => String(a.id) === String(t.to_account_id)) || {}).currency || 'CNY') : null,
         category: categoryPath(t.category_id),
         note: t.note || '',
         tags: (t.tags || []).slice(0, 8),
         reimbursable: !!t.reimbursable,
       })),
       goals: goals.map(g => ({
-        id: g.id, book_id: g.book_id || S().defaultBookId(), book: S().bookName(g.book_id || S().defaultBookId()),
         name: g.name, icon: g.icon || '🎯', target_amount: Number(g.target_amount) || 0,
         saved_amount: Number(g.saved_amount) || 0, deadline: g.deadline || null, done: !!g.done,
       })),
       budgets: budgets.map(b => ({
-        book_id: b.book_id || S().defaultBookId(), book: S().bookName(b.book_id || S().defaultBookId()),
-        category_id: b.category_id || null, category_kind: b.category_id ? (S().category(b.category_id) || {}).kind : null,
         month_key: b.month_key,
         category: b.category_id ? categoryPath(b.category_id) : '',
         amount: Number(b.amount) || 0,
@@ -294,11 +260,10 @@ window.Share = (function () {
     if (!st) return { error: '云存储不可用，请检查网络' }
 
     const sid = o.sid || randStr(12)
-    const previous = o.sid ? myShares().find(x => x.sid === sid) : null
-    const previousCode = previous && parseCode(previous.code)
-    if (o.sid && (!previousCode || previousCode.uid !== String(sess.user.id))) return { error: '找不到当前账号的共享码，无法安全更新' }
-    const secret = previousCode ? previousCode.secret : newSecret()
-    const code = buildCode(sess.user.id, sid, secret)
+    /* 「更新」时沿用原 secret，否则已发出去的码会突然失效；
+       只有「重新生成共享码」才换 secret（o.newSecret） */
+    const prev = o.sid ? myShares().find(x => x.sid === o.sid) : null
+    const secret = o.newSecret || (prev && prev.secret) || randStr(16)
     const label = (o.label || '共享账本').slice(0, 20)
     U().toast('正在生成加密快照…')
     let snap
@@ -309,20 +274,30 @@ window.Share = (function () {
     try { payload = await encryptJson(snap, sid, secret) } catch (e) { return { error: '加密失败：' + (e.message || '') } }
     if (payload.length > 12 * 1024 * 1024) return { error: '账目太多（' + snap.transactions.length + ' 笔），单次共享上限约 12MB' }
 
-    const original = myShares()
-    const list = original.filter(x => x.sid !== sid)
-    list.unshift({
-      sid: sid, code: code, label: label, scope: o.scope || 'all',
-      inc: o.include || null,
-      at: new Date().toISOString(), count: snap.transactions.length, bytes: payload.length,
-    })
-    if (!saveMyShares(list)) return { error: '无法保存共享码，请检查本机存储空间后重试' }
     const path = sharePath(sess.user.id, sid)
     try {
       const up = await st.upload(path, new Blob([payload], { type: 'application/json' }), { contentType: 'application/json', upsert: true })
-      if (up && up.error) return { error: up.error.message || '上传失败；共享码已保存在本机，可重试更新' }
-    } catch (e) { return { error: ((e && e.message) || '上传失败，请检查网络') + '；共享码已保存在本机，可重试更新' } }
+      if (up && up.error) return { error: up.error.message || '上传失败' }
+    } catch (e) { return { error: (e && e.message) || '上传失败，请检查网络' } }
+
+    const code = buildCode(sess.user.id, sid, secret)
+    const list = myShares().filter(x => x.sid !== sid)
+    list.unshift({
+      sid: sid, secret: secret, code: code, label: label, scope: o.scope || 'all',
+      /* 记住这次的勾选，「更新」时用同一套设置，不会悄悄改变发出去的内容 */
+      inc: o.include || null,
+      at: new Date().toISOString(), count: snap.transactions.length, bytes: payload.length,
+    })
+    saveMyShares(list)
     return { ok: true, code: code, sid: sid, count: snap.transactions.length, bytes: payload.length }
+  }
+
+  /* 重新生成共享码：换一把新密钥并把快照重加密上传，
+     旧码从这一刻起解不开（拿到旧码的人刷新会得到「解密失败」）。 */
+  async function rotate(sid) {
+    const s = myShares().find(x => x.sid === sid)
+    if (!s) return { error: '这份共享已经不在了' }
+    return publish({ sid: sid, label: s.label, scope: s.scope, include: s.inc || null, newSecret: randStr(16) })
   }
 
   async function revoke(sid) {
@@ -356,50 +331,33 @@ window.Share = (function () {
     } catch (e) { return { error: (e && e.message) || '下载失败，请检查网络' } }
     try {
       const snap = await decryptJson(text, p.sid, p.secret)
-      return { ok: true, snap: snap, sid: p.sid, uid: p.uid }
+      return { ok: true, snap: snap, sid: p.sid, uid: p.uid, code: buildCode(p.uid, p.sid, p.secret) }
     } catch (e) {
-      return { error: '解密失败：共享码可能被改动过，请让账本主重新发一次' }
+      return { error: '解密失败：共享码可能被改动过，或账本主刚重新生成过共享码，请让对方再发一次' }
     }
   }
 
   /* ---------------- 合并 ---------------- */
-  /* 去重按目标账号隔离；新快照使用来源库 + 来源交易 ID，不把同内容的两笔吞掉。 */
-  async function digestId(value) {
-    if (window.crypto && window.crypto.subtle && typeof TextEncoder !== 'undefined') {
-      const bytes = new Uint8Array(await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
-      return Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('')
-    }
-    /* 非安全上下文只用于兼容已有明文快照；保留完整身份，避免弱哈希碰撞。 */
-    return encodeURIComponent(value)
+  function fpOf(t) {
+    return [t.date, t.type, t.amount, t.account, t.toAccount, t.category, t.note].join('|')
   }
-  function targetIdentity() {
-    return S().mode === 'cloud' ? 'cloud:' + S().state.uid : 'guest:' + (S().state.sourceId || 'legacy')
-  }
-  function seenSet(target) {
-    const arr = readJson(SEEN_KEY + ':v2:' + encodeURIComponent(target || targetIdentity()), [])
+  function seenSet() {
+    const arr = readJson(SEEN_KEY, [])
     return new Set(Array.isArray(arr) ? arr : [])
   }
-  function saveSeen(set, target) {
+  function saveSeen(set) {
     const arr = Array.from(set)
-    writeJson(SEEN_KEY + ':v2:' + encodeURIComponent(target || targetIdentity()), arr.slice(Math.max(0, arr.length - SEEN_MAX)))
-  }
-  async function sourceIdentity(snap, sid, uid) {
-    if (snap.sourceId) return String(snap.sourceId)
-    /* 旧备份缺来源库 ID；同一文件两种恢复入口仍使用相同身份。 */
-    if (sid === 'vault' || sid === 'vault-local') return 'backup:' + await digestId(JSON.stringify(snap))
-    return 'share:' + String(uid || '') + ':' + String(sid || '')
-  }
-  function legacyFingerprint(t) {
-    return JSON.stringify([t.book || '', t.date, t.type, t.amount, t.account, t.currency || '',
-      t.toAccount || '', t.toCurrency || '', t.category || '', t.note || ''])
+    writeJson(SEEN_KEY, arr.slice(Math.max(0, arr.length - SEEN_MAX)))
   }
 
-  /* 已部署 v1 写入的标记仍可查验；仅云端实际命中才采信，绝不信任跨账号旧缓存。 */
-  function legacyOperation(snap, sid, t) {
+  /* 稳定操作 ID：同一份快照的同一笔账目，无论重试多少次、换设备、清缓存，
+     都算出同一个 ID。写进 tags 的 `_op:` 里（用户不可见，cleanTags 会摘掉），
+     比只存本机的 seen 集合多一道跨设备防线。 */
+  function batchIdOf(snap, sid) {
     const raw = String(sid || 'snap') + '|' + String(snap.at || '') + '|' + String((snap.transactions || []).length)
     let h = 5381
-    for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) & 0x7fffffff
-    return 'sh' + h.toString(36) + ':' + [t.date, t.type, t.amount, t.account, t.toAccount, t.category, t.note].join('|')
+    for (let i = 0; i < raw.length; i++) { h = ((h << 5) + h + raw.charCodeAt(i)) & 0x7fffffff }
+    return 'sh' + h.toString(36)
   }
 
   /* 合并一份快照。返回的 stats 里：
@@ -410,292 +368,162 @@ window.Share = (function () {
        failedItems  失败明细（指纹 + 备注 + 原因），供界面展示与重试 */
   async function mergeSnapshot(snap, label, sid, uid, opts) {
     const DB = S()
-    const target = { mode: DB.mode, uid: DB.state.uid, sourceId: DB.state.sourceId, identity: targetIdentity() }
-    const assertTarget = () => {
-      if (S() !== DB || DB.mode !== target.mode || DB.state.uid !== target.uid ||
-          (target.mode === 'guest' && DB.state.sourceId !== target.sourceId)) {
-        const error = new Error('恢复期间账号或本机账本已切换，已停止后续写入，请切回原账号后重试')
-        error.code = 'TARGET_CHANGED'
-        throw error
-      }
-    }
-    const checked = async operation => {
-      assertTarget()
-      const result = await operation()
-      assertTarget()
-      return result
-    }
     const stats = {
       book: '', accounts: 0, categories: 0,
       added: 0, transactions: 0, dup: 0, invalid: 0, failed: 0, skipped: 0,
-      goals: 0, budgets: 0, batchId: '', failedItems: [], invalidItems: [], bookIds: [], bookNames: [],
-    }
-    const source = await checked(() => sourceIdentity(snap, sid, uid))
-    const batchId = 'sh2-' + await checked(() => digestId(source))
-    stats.batchId = batchId
-    const entityKey = 'ledger10_snapshot_entities:v2:' + encodeURIComponent(target.identity) + ':' + batchId
-    const entities = readJson(entityKey, {}) || {}
-    const savedBooks = new Map(Array.isArray(entities.books) ? entities.books : [])
-    const savedAccounts = new Map(Array.isArray(entities.accounts) ? entities.accounts : [])
-    const savedGoals = new Map(Array.isArray(entities.goals) ? entities.goals : [])
-    const savedTransactions = new Map(Array.isArray(entities.transactions) ? entities.transactions : [])
-    const saveEntities = () => {
-      assertTarget()
-      writeJson(entityKey, { books: Array.from(savedBooks), accounts: Array.from(savedAccounts), goals: Array.from(savedGoals), transactions: Array.from(savedTransactions) })
+      goals: 0, budgets: 0, batchId: '', failedItems: [],
     }
 
-    /* 1) 保留来源账本；label 只是本次恢复/加入的显示名称。旧快照无归属时才用恢复账本。 */
+    /* 1) 账本 */
     const bookName = (label || snap.label || '共享账本').slice(0, 20)
+    let book = DB.books().find(b => b.name === bookName)
+    if (!book) {
+      book = await DB.addBook({ name: bookName, icon: '👨‍👩‍👧', sort_order: 90 })
+    }
     stats.book = bookName
-    const bookMap = new Map()
-    const booksByName = new Map()
-    const usedBooks = new Set()
-    const rememberName = (map, name, id) => {
-      if (!map.has(name)) map.set(name, id)
-      else if (map.get(name) !== id) map.set(name, null) /* 同名歧义不能猜 */
-    }
-    for (const b of snap.books || []) {
-      const mapped = b.id != null ? savedBooks.get(String(b.id)) : null
-      let book = mapped != null ? DB.books().find(x => x.id === mapped && !usedBooks.has(x.id)) : null
-      if (!book) book = DB.books().find(x => x.name === b.name && !usedBooks.has(x.id))
-      if (!book) book = await checked(() => DB.addBook({ name: b.name, icon: b.icon || '📒', sort_order: 90 }))
-      if (!book) throw new Error('恢复账本失败，请重试')
-      usedBooks.add(book.id)
-      if (b.id != null) {
-        bookMap.set(String(b.id), book.id)
-        savedBooks.set(String(b.id), book.id)
-        saveEntities()
-      }
-      rememberName(booksByName, b.name, book.id)
-    }
-    /* v1 交易保留了 book 名称，即使 books 列表不完整也可恢复。 */
-    for (const item of [].concat(snap.transactions || [], snap.goals || [], snap.budgets || [])) {
-      if (!item.book || booksByName.has(item.book)) continue
-      let book = DB.books().find(x => x.name === item.book)
-      if (!book) book = await checked(() => DB.addBook({ name: item.book, icon: '📒', sort_order: 90 }))
-      if (!book) throw new Error('恢复账本失败，请重试')
-      booksByName.set(item.book, book.id)
-    }
-    let fallbackBookId = null
-    const bookOf = async item => {
-      if (item.book_id != null && bookMap.has(String(item.book_id))) return bookMap.get(String(item.book_id))
-      if (item.book && booksByName.get(item.book)) return booksByName.get(item.book)
-      if (item.book || item.book_id != null) return null
-      const unique = Array.from(new Set(Array.from(booksByName.values()).filter(id => id != null)))
-      if (unique.length === 1) return unique[0]
-      if (!fallbackBookId) {
-        let book = DB.books().find(b => b.name === bookName)
-        if (!book) book = await checked(() => DB.addBook({ name: bookName, icon: '📒', sort_order: 90 }))
-        fallbackBookId = book ? book.id : DB.defaultBookId()
-      }
-      return fallbackBookId
-    }
+    const bookId = book ? book.id : DB.defaultBookId()
 
-    /* 2) 新快照按 ID 映射；旧快照只在名称/币种不歧义时对齐。 */
-    const accMap = new Map()
-    const accNames = new Map()
-    const accNamesCurrency = new Map()
-    const usedAccounts = new Set()
+    /* 2) 账户（按名称对齐） */
+    const accMap = {}
     for (const a of snap.accounts || []) {
-      const currency = a.currency || 'CNY'
-      const mapped = a.id != null ? savedAccounts.get(String(a.id)) : null
-      let made = mapped != null ? DB.allAccounts().find(x => x.id === mapped && (x.currency || 'CNY') === currency && !usedAccounts.has(x.id)) : null
-      if (!made) made = DB.allAccounts().find(x => x.name === a.name && (x.currency || 'CNY') === currency &&
-        (x.kind || 'cash') === (a.kind || 'cash') && (Number(x.initial_balance) || 0) === (Number(a.initial_balance) || 0) && !usedAccounts.has(x.id))
-      if (!made) {
-        made = await checked(() => DB.addAccount({
-          name: a.name, kind: a.kind || 'cash', icon: a.icon || '💰', color: a.color || '#2f6bff',
-          currency: currency, initial_balance: a.initial_balance || 0, sort_order: 95,
-        }))
-        if (made) stats.accounts++
-      }
-      if (!made) continue
-      usedAccounts.add(made.id)
-      if (a.id != null) {
-        accMap.set(String(a.id), made.id)
-        savedAccounts.set(String(a.id), made.id)
-        saveEntities()
-      }
-      rememberName(accNames, a.name, made.id)
-      rememberName(accNamesCurrency, JSON.stringify([a.name, currency]), made.id)
-    }
-    const accountOf = (id, name, currency) => {
-      if (id != null) return accMap.get(String(id)) || null
-      return currency ? accNamesCurrency.get(JSON.stringify([name, currency])) || null : accNames.get(name) || null
+      const hit = DB.allAccounts().find(x => x.name === a.name)
+      if (hit) { accMap[a.name] = hit.id; continue }
+      const made = await DB.addAccount({
+        name: a.name, kind: a.kind || 'cash', icon: a.icon || '💰', color: a.color || '#2f6bff',
+        currency: a.currency || 'CNY', initial_balance: a.initial_balance || 0, sort_order: 95,
+      })
+      if (made) { accMap[a.name] = made.id; stats.accounts++ }
     }
 
-    /* 3) 分类完整路径与类型共同定位，新快照优先稳定 ID。 */
-    const catMap = new Map()
-    const catPaths = new Map()
-    const sourcePaths = new Map()
-    const keyOf = (kind, path) => JSON.stringify([kind, path])
+    /* 3) 分类（先建父级，再建子级；按 类型+父级+名称 对齐） */
+    const catMap = {}
     const byName = (kind, name, parent) => (DB.state.categories || []).find(c =>
-      c.kind === kind && c.name === name && String(c.parent_id || '') === String(parent || ''))
-    let pending = (snap.categories || []).slice()
-    while (pending.length) {
-      const remaining = []
-      let progressed = false
-      for (const c of pending) {
-        let pid = null
-        let parentPath = ''
-        if (c.parent_id != null) {
-          pid = catMap.get(String(c.parent_id))
-          parentPath = sourcePaths.get(String(c.parent_id))
-          if (!pid || !parentPath) { remaining.push(c); continue }
-        } else if (c.parent) {
-          pid = catPaths.get(keyOf(c.kind, c.parent))
-          parentPath = c.parent
-          if (!pid) { remaining.push(c); continue }
-        }
-        let made = byName(c.kind, c.name, pid)
-        if (!made) {
-          made = await checked(() => DB.addCategory({ kind: c.kind, name: c.name, icon: c.icon || '📦', color: c.color || '#8a93a6', parent_id: pid }))
-          if (made) stats.categories++
-        }
-        if (!made) throw new Error('恢复分类失败，请重试')
-        const path = parentPath ? parentPath + '/' + c.name : c.name
-        if (c.id != null) {
-          catMap.set(String(c.id), made.id)
-          sourcePaths.set(String(c.id), path)
-        }
-        rememberName(catPaths, keyOf(c.kind, path), made.id)
-        progressed = true
-      }
-      if (!progressed) throw new Error('备份分类的父级关系不完整，未继续恢复账目')
-      pending = remaining
+      c.kind === kind && c.name === name && ((c.parent_id || 0) === (parent || 0)))
+    const parents = (snap.categories || []).filter(c => !c.parent)
+    const children = (snap.categories || []).filter(c => c.parent)
+    for (const c of parents) {
+      const hit = byName(c.kind, c.name, null)
+      if (hit) { catMap[c.kind + '|' + c.name] = hit.id; continue }
+      try {
+        const made = await DB.addCategory({ kind: c.kind, name: c.name, icon: c.icon || '📦', color: c.color || '#8a93a6', parent_id: null })
+        if (made) { catMap[c.kind + '|' + c.name] = made.id; stats.categories++ }
+      } catch (e) { /* 单个失败不阻断 */ }
     }
-    const catOf = (id, path, kind) => {
-      if (id != null) return catMap.get(String(id)) || null
-      return path && kind ? catPaths.get(keyOf(kind, path)) || null : null
+    for (const c of children) {
+      const pid = catMap[c.kind + '|' + c.parent]
+      if (!pid) continue
+      const hit = byName(c.kind, c.name, pid)
+      if (hit) { catMap[c.kind + '|' + c.name] = hit.id; continue }
+      try {
+        const made = await DB.addCategory({ kind: c.kind, name: c.name, icon: c.icon || '', color: c.color || '#8a93a6', parent_id: pid })
+        if (made) { catMap[c.kind + '|' + c.name] = made.id; stats.categories++ }
+      } catch (e) { /* 忽略 */ }
+    }
+    const catOf = path => {
+      if (!path) return null
+      const parts = String(path).split('/')
+      if (parts.length >= 2) {
+        return catMap['expense|' + path] || catMap['income|' + path] ||
+          catMap['expense|' + parts[parts.length - 1]] || catMap['income|' + parts[parts.length - 1]] || null
+      }
+      return catMap['expense|' + path] || catMap['income|' + path] || null
     }
 
-    /* 4) 交易身份按来源库/记录定位，旧快照按同内容出现次数区分合法重复行。 */
-    const seen = seenSet(target.identity)
-    const occurrences = new Map()
-    const sourceIds = new Set()
-    const invalid = (t, fp, message) => {
-      stats.invalid++
-      stats.invalidItems.push({ fp: fp, note: t.note || '', amount: t.amount, date: t.date || '', err: message })
-    }
+    /* 4) 账目（指纹去重） */
+    const seen = seenSet()
+    const batchId = batchIdOf(snap, sid)
+    stats.batchId = batchId
+    const batch = []
     for (const t of snap.transactions || []) {
-      assertTarget()
-      const content = legacyFingerprint(t)
-      const occurrence = occurrences.get(content) || 0
-      occurrences.set(content, occurrence + 1)
-      const identity = t.id != null ? 'id:' + t.id : 'row:' + content + ':' + occurrence
-      const fp = batchId + ':' + await checked(() => digestId(identity))
+      const fp = fpOf(t)
+      /* 只重试失败项时，别的行直接放过（它们上次已经处理过，不该重复计数） */
       if (opts && opts.onlyFp && opts.onlyFp.indexOf(fp) < 0) continue
-      if (t.id != null && sourceIds.has(String(t.id))) { invalid(t, fp, '备份内交易 ID 重复'); continue }
-      if (t.id != null) sourceIds.add(String(t.id))
+      if (seen.has(fp)) { stats.dup++; continue }
       const kind = t.type === 'income' ? 'income' : 'expense'
-      let catId = catOf(t.category_id, t.category, kind)
-      if (t.type !== 'transfer' && !catId) {
-        if (t.category_id != null || t.category) { invalid(t, fp, '原分类不存在或名称有歧义，请检查备份分类关系'); continue }
+      let catId = catOf(t.category)
+      if (!catId) {
         const fallback = (DB.state.categories || []).find(c => c.kind === kind && !c.parent_id && c.name === '其他')
         catId = fallback ? fallback.id : null
       }
-      const accId = accountOf(t.account_id, t.account, t.currency)
-      const toId = t.type === 'transfer' ? accountOf(t.to_account_id, t.toAccount, t.toCurrency) : null
-      const bookId = await checked(() => bookOf(t))
-      const hasAccountRef = t.account_id != null || !!t.account
-      if ((!accId && hasAccountRef) || !bookId || (t.type === 'transfer' && (!accId || !toId || toId === accId))) {
-        invalid(t, fp, !bookId ? '原账本不存在或名称有歧义' : '原账户/转账目标不存在、币种或名称有歧义')
-        continue
+      const accId = accMap[t.account] || (DB.accounts()[0] ? DB.accounts()[0].id : null)
+      if (!accId) { stats.invalid++; continue }
+      const toId = t.type === 'transfer' ? (accMap[t.toAccount] || null) : null
+      if (t.type === 'transfer' && (!toId || toId === accId)) { stats.invalid++; continue }
+      /* 跨设备防线：同一份快照的同一笔，别的地方已经落过库了。
+         ⚠️ 只有云端后端认 `_op:` 标记（hasOp 真实生效）；游客侧没有跨设备一说，
+         硬写标记只会污染本机标签栏，所以游客模式不加。 */
+      const opId = batchId + ':' + fp
+      if (DB.mode === 'cloud' && DB.hasOp) {
+        try {
+          if (await DB.hasOp('transactions', opId)) { stats.dup++; seen.add(fp); continue }
+        } catch (e) { /* 查不动就按新账目写，交给下面的 try 兜底 */ }
       }
+      const row = {
+        txn_type: t.type,
+        amount: t.amount,
+        occurred_at: F.iso(F.parseInput(t.date)),
+        account_id: accId,
+        to_account_id: toId,
+        category_id: t.type === 'transfer' ? null : catId,
+        note: t.note || '',
+        tags: DB.mode === 'cloud' && DB.opTag ? (t.tags || []).concat([DB.opTag(opId)]) : (t.tags || []),
+        reimbursable: !!t.reimbursable,
+        book_id: bookId,
+      }
+      batch.push({ row: row, fp: fp, note: t.note || '', amount: t.amount, date: t.date })
+    }
+    for (const item of batch) {
       try {
-        if (DB.mode === 'cloud' && DB.hasOp) {
-          /* 云端必须真实查到记录才算重复；缓存不能证明当前账号仍持有它。 */
-          let found = await checked(() => DB.hasOp('transactions', fp))
-          if (!found) found = await checked(() => DB.hasOp('transactions', legacyOperation(snap, sid, t)))
-          if (!found && (sid === 'vault' || sid === 'vault-local')) {
-            found = await checked(() => DB.hasOp('transactions', legacyOperation(snap, sid === 'vault' ? 'vault-local' : 'vault', t)))
-          }
-          if (found) { stats.dup++; seen.add(fp); continue }
-        } else {
-          const previousId = savedTransactions.get(fp)
-          const existing = previousId != null ? await checked(() => DB.getTransaction(previousId)) : null
-          /* 回收站仍保留原记录，尊重用户软删除；物理删除后允许从备份补回。 */
-          if (existing) {
-            savedTransactions.set(fp, existing.id)
-            saveEntities()
-            stats.dup++; seen.add(fp); continue
-          }
-          savedTransactions.delete(fp)
-          seen.delete(fp)
-        }
-        const tags = (Array.isArray(t.tags) ? t.tags : []).filter(tag => typeof tag !== 'string' || tag.slice(0, 4) !== '_op:')
-        const row = {
-          txn_type: t.type, amount: t.amount, occurred_at: F.iso(F.parseInput(t.date)),
-          account_id: accId, to_account_id: toId, category_id: t.type === 'transfer' ? null : catId,
-          note: t.note || '', tags: DB.mode === 'cloud' && DB.opTag ? tags.concat([DB.opTag(fp)]) : tags,
-          reimbursable: !!t.reimbursable, book_id: bookId,
-        }
-        const made = await checked(() => DB.addTransaction(row))
-        if (made && made.id != null) { savedTransactions.set(fp, made.id); saveEntities() }
+        await DB.addTransaction(item.row)
         stats.added++
-        seen.add(fp)
+        /* 只有真正落库了才记住这个指纹：失败的留着，重试时还能再试 */
+        seen.add(item.fp)
       } catch (e) {
-        assertTarget()
         stats.failed++
-        stats.failedItems.push({ fp: fp, note: t.note || '', amount: t.amount, date: t.date || '', err: (e && e.message) || String(e) })
+        stats.failedItems.push({
+          fp: item.fp, note: item.note || '', amount: item.amount, date: item.date || '',
+          err: (e && e.message) || String(e),
+        })
       }
     }
-    assertTarget()
-    saveSeen(seen, target.identity)
+    /* seen 里现在只有「确实在库里」的指纹，写回本机是安全的 */
+    saveSeen(seen)
+    /* 老界面/老测试读的 transactions = 真正写成功的笔数 */
     stats.transactions = stats.added
+    /* 老界面/老测试读的 skipped = 重复 + 不合法 + 失败 */
     stats.skipped = stats.dup + stats.invalid + stats.failed
 
-    /* 5) 独立目标按来源 ID 一一映射，不能吞掉同账本的两个同名目标。 */
-    const usedGoals = new Set()
+    /* 5) 攒钱目标（按名称对齐） */
     for (const g of snap.goals || []) {
-      const bookId = await checked(() => bookOf(g))
-      if (!bookId) continue
-      const allGoals = DB.state.goals || DB.listGoals()
-      const mapped = g.id != null ? savedGoals.get(String(g.id)) : null
-      let made = mapped != null ? allGoals.find(x => x.id === mapped && !usedGoals.has(x.id)) : null
-      if (!made) made = allGoals.find(x => !usedGoals.has(x.id) && x.name === g.name &&
-        String(x.book_id || DB.defaultBookId()) === String(bookId) &&
-        Number(x.target_amount) === Number(g.target_amount) && (Number(x.saved_amount) || 0) === (Number(g.saved_amount) || 0))
-      if (!made) {
-        made = await checked(() => DB.addGoal({
+      const hit = DB.listGoals().find(x => x.name === g.name)
+      if (hit) continue
+      try {
+        await DB.addGoal({
           name: g.name, icon: g.icon || '🎯', target_amount: g.target_amount || 0,
-          saved_amount: g.saved_amount || 0, deadline: g.deadline || null, done: !!g.done, book_id: bookId,
-        }))
-        if (!made) throw new Error('恢复攒钱目标失败，请重试')
+          saved_amount: g.saved_amount || 0, deadline: g.deadline || null, done: !!g.done,
+          book_id: bookId,
+        })
         stats.goals++
-      }
-      usedGoals.add(made.id)
-      if (g.id != null) { savedGoals.set(String(g.id), made.id); saveEntities() }
+      } catch (e) { /* 忽略 */ }
     }
 
-    /* 6) 预算对齐 月 + 分类 + 账本，恢复后还原用户原来的视图。 */
-    const previousBook = DB.activeBookId()
-    try {
-      for (const b of snap.budgets || []) {
-        if (!b.month_key || !b.amount) continue
-        const bookId = await checked(() => bookOf(b))
-        if (!bookId) continue
-        const catId = b.category_id != null || b.category ? catOf(b.category_id, b.category, b.category_kind || 'expense') : null
-        if ((b.category_id != null || b.category) && !catId) continue
-        assertTarget()
-        DB.setActiveBook(bookId)
+    /* 6) 预算（按月 + 分类对齐） */
+    for (const b of snap.budgets || []) {
+      if (!b.month_key || !b.amount) continue
+      const catId = b.category ? catOf(b.category) : null
+      try {
         if (DB.budgetOf(b.month_key, catId) == null) {
-          await checked(() => DB.setBudget(b.month_key, catId, b.amount, bookId))
+          await DB.setBudget(b.month_key, catId, b.amount)
           stats.budgets++
         }
-      }
-    } finally {
-      if (S() === DB && DB.mode === target.mode && DB.state.uid === target.uid &&
-          (target.mode !== 'guest' || DB.state.sourceId === target.sourceId)) DB.setActiveBook(previousBook)
+      } catch (e) { /* 忽略 */ }
     }
-    assertTarget()
-    stats.bookIds = Array.from(new Set(Array.from(bookMap.values()).concat(Array.from(booksByName.values()), fallbackBookId).filter(id => id != null)))
-    stats.bookNames = stats.bookIds.map(id => (DB.books().find(b => b.id === id) || {}).name || '账本')
 
-    /* 记录到「我加入的」 */
+    /* 记录到「我加入的」。code 必须原样保存（含 secret），
+       否则下次「刷新」会用一条没有 secret 的旧格式码去解密，直接失败。 */
     const joins = joinedShares().filter(x => x.sid !== sid)
     joins.unshift({
-      sid: sid, code: (opts && opts.shareCode) || ((joinedShares().find(x => x.sid === sid && parseCode(x.code) && parseCode(x.code).uid === uid) || {}).code) || buildCode(uid, sid), label: bookName,
+      sid: sid, code: (opts && opts.code) || buildCode(uid, sid), label: bookName,
       at: new Date().toISOString(), lastAt: new Date().toISOString(),
       count: (snap.transactions || []).length,
     })
@@ -709,7 +537,8 @@ window.Share = (function () {
     const joins = joinedShares()
     const ok = cryptoOk()
     let html = '<div class="sheet-head"><span class="sheet-title">共享账本</span><button id="shClose" class="btn sm line">关闭</button></div>'
-    html += '<div class="card"><div class="small muted">把账本加密后发给家人，对方凭共享码加入。新共享码包含密钥，请妥善保管；旧 SG1 共享的密钥可由对象标识推导，建议撤回后重新发布。</div>' +
+    html += '<div class="card"><div class="small muted">把账本加密后发给家人，对方凭共享码加入就能看到你的账目。' +
+      '数据以密文存放，只有拿到共享码的人才能解开。</div>' +
       '<div class="small muted" style="margin-top:6px">当前为<b>单向共享</b>：你发布、对方订阅并随时刷新；' +
       '对方的新账目不会自动回到你这边。</div></div>'
 
@@ -730,6 +559,7 @@ window.Share = (function () {
         '<button class="btn sm line" data-shcopy="' + s.sid + '">复制码</button>' +
         '<button class="btn sm line" data-shlink="' + s.sid + '">复制链接</button>' +
         '<button class="btn sm ghost" data-shupd="' + s.sid + '">更新</button>' +
+        '<button class="btn sm ghost" data-shrot="' + s.sid + '">换码</button>' +
         '<button class="btn sm danger" data-shrev="' + s.sid + '">撤回</button>' +
         '</div></div>').join('') + '</div>'
     }
@@ -749,7 +579,7 @@ window.Share = (function () {
         '</div></div>').join('') + '</div>'
     }
     html += '<button class="btn block" id="shJoin" style="margin-top:12px">' + ic('key') + ' 用共享码加入</button>'
-    html += '<div class="hint">共享内容不含图片凭证；金额与原账户币种一并保留。</div>'
+    html += '<div class="hint">共享内容不含图片凭证；金额按「分」原样传递，账户币种一并带过来。</div>'
 
     U().openSheet(html)
     document.getElementById('shClose').addEventListener('click', U().closeSheet)
@@ -775,8 +605,16 @@ window.Share = (function () {
       U().toast('已更新为最新 ' + r.count + ' 笔')
       openShareCenter()
     }))
+    document.querySelectorAll('#sheet [data-shrot]').forEach(b => b.addEventListener('click', async () => {
+      if (!await window.UI.confirm('重新生成共享码？\n\n旧码会立刻失效，已经加入的家人需要拿新码重新加入。\n已导入的账目不受影响。')) return
+      b.disabled = true; b.textContent = '生成中…'
+      const r = await rotate(b.getAttribute('data-shrot'))
+      if (r.error) { U().toast(r.error); b.disabled = false; b.textContent = '换码'; return }
+      U().toast('已换成新码，旧码不能再解密')
+      openShareCenter()
+    }))
     document.querySelectorAll('#sheet [data-shrev]').forEach(b => b.addEventListener('click', async () => {
-      if (!(await confirmSheet({ title: '撤回分享', danger: true, okText: '撤回', body: '撤回后，拿到共享码的人将无法再刷新。确定撤回？' }))) return
+      if (!await window.UI.confirm('撤回后，拿到共享码的人将无法再刷新。确定撤回？')) return
       const r = await revoke(b.getAttribute('data-shrev'))
       if (r.error) { U().toast(r.error); return }
       U().toast('已撤回')
@@ -844,7 +682,8 @@ window.Share = (function () {
       '<input type="checkbox" id="pubOtherBook" style="width:20px;height:20px;flex:none"> 包含其他账本的名称</label>' +
       '<div class="card"><div class="small muted" id="pubPrev">正在估算…</div></div>' +
       '</div>' +
-      '<div class="card"><div class="small muted">新共享使用随机密钥加密，密钥包含在共享码里；请仅发给信任的人。旧 SG1 共享仍需撤回后重新发布才能使用新密钥。</div></div>' +
+      '<div class="card"><div class="small muted">快照会先用共享码派生的密钥加密，再上传到云端共享区。' +
+      '对方需要完整共享码才能解开，其他人只能看到密文。</div></div>' +
       '<div class="err" id="pubErr"></div>' +
       '<button class="btn block" id="pubGo">生成并上传</button>'
     )
@@ -909,10 +748,10 @@ window.Share = (function () {
   function openJoinSheet(prefill) {
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">加入共享账本</span><button id="jnClose" class="btn sm line">关闭</button></div>' +
-      '<div class="small muted" style="margin-bottom:10px">把家人给你的共享码粘贴到下面。加入后会保留来源账本归属，' +
+      '<div class="small muted" style="margin-bottom:10px">把家人给你的共享码粘贴到下面。加入后账目会合并到一个独立账本里，' +
       '可以随时回来「刷新」拉取最新。</div>' +
       '<div class="field"><label>共享码</label>' +
-      '<textarea id="jnCode" class="textarea" rows="3" placeholder="粘贴 SG2 或旧版 SG1 共享码">' + F.escapeHtml(prefill || '') + '</textarea></div>' +
+      '<textarea id="jnCode" class="textarea" rows="3" placeholder="SG1-xxxxxxxx-xxxxxxxxxxxx">' + F.escapeHtml(prefill || '') + '</textarea></div>' +
       '<div class="err" id="jnErr"></div>' +
       '<button class="btn block" id="jnGo">加入并导入</button>'
     )
@@ -933,7 +772,7 @@ window.Share = (function () {
       '<div class="card">' +
       '<div class="kv"><span>新增账目</span><b class="num" style="color:var(--income)">' + stats.added + ' 笔</b></div>' +
       '<div class="kv"><span>跳过（已存在）</span><b class="num">' + stats.dup + ' 笔</b></div>' +
-      (stats.invalid ? '<div class="kv"><span>未导入（关联关系需检查）</span><b class="num">' + stats.invalid + ' 笔</b></div>' : '') +
+      (stats.invalid ? '<div class="kv"><span>不合规（缺账户/转账目标）</span><b class="num">' + stats.invalid + ' 笔</b></div>' : '') +
       (stats.failed ? '<div class="kv"><span style="color:var(--expense)">写入失败</span>' +
         '<b class="num" style="color:var(--expense)">' + stats.failed + ' 笔</b></div>' : '') +
       '<div class="kv"><span>新建账户</span><b class="num">' + stats.accounts + ' 个</b></div>' +
@@ -941,36 +780,34 @@ window.Share = (function () {
       (stats.goals ? '<div class="kv"><span>新建攒钱目标</span><b class="num">' + stats.goals + ' 个</b></div>' : '') +
       (stats.budgets ? '<div class="kv"><span>同步预算</span><b class="num">' + stats.budgets + ' 条</b></div>' : '') +
       '</div>'
-    const issues = (stats.invalidItems || []).concat(stats.failedItems || [])
-    if (issues.length) {
+    if (stats.failed && stats.failedItems && stats.failedItems.length) {
       h += '<div class="card"><div class="small" style="color:var(--expense);font-weight:600">' +
-        '下面 ' + issues.length + ' 笔没有写入，也没有被算成「已存在」；请按原因修正或重试：</div>' +
-        issues.slice(0, 5).map(f =>
+        '下面 ' + stats.failedItems.length + ' 笔没有写入，也没有被算成「已存在」，重试即可补回：</div>' +
+        stats.failedItems.slice(0, 5).map(f =>
           '<div class="small muted" style="margin-top:4px">· ' + esc(f.date || '') + ' ' +
           esc(f.note || '(无备注)') + ' —— ' + esc(f.err || '未知原因') + '</div>').join('') +
-        (issues.length > 5 ? '<div class="small muted">…等共 ' + issues.length + ' 笔</div>' : '') +
+        (stats.failedItems.length > 5 ? '<div class="small muted">…等共 ' + stats.failedItems.length + ' 笔</div>' : '') +
         '</div>'
     }
-    h += '<div class="small muted">账目保留在「' + esc((stats.bookNames || [stats.book]).join('、')) + '」，可在顶部切换账本查看。' +
+    h += '<div class="small muted">账目已归到账本「' + esc(stats.book) + '」，在顶部账本切换里可以单独查看。' +
       '同一份快照重复导入不会产生重复账目。</div>' +
       (stats.noBalances ? '<div class="small muted" style="margin-top:4px">这份共享没有包含账户余额，' +
         '导入的账户余额按 0 起算，以你自己这边的实际金额为准。</div>' : '') +
       (stats.failed ? '<button class="btn block" id="jrRetry" style="margin-top:12px">重试剩余 ' + stats.failed + ' 笔</button>' : '') +
-      '<button class="btn block" id="jrGo" style="margin-top:12px">查看导入账目</button>'
+      '<button class="btn block" id="jrGo" style="margin-top:12px">去看这个账本</button>'
     return h
   }
 
   function showJoinReport(stats) {
     U().openSheet(
-      '<div class="sheet-head"><span class="sheet-title">' + (stats.failed || stats.invalid ? '部分账目未写入' : '已加入共享账本') +
+      '<div class="sheet-head"><span class="sheet-title">' + (stats.failed ? '部分账目未写入' : '已加入共享账本') +
       '</span><button id="jrClose" class="btn sm line">关闭</button></div>' + joinReportHtml(stats)
     )
     document.getElementById('jrClose').addEventListener('click', U().closeSheet)
     document.getElementById('jrGo').addEventListener('click', async () => {
       U().closeSheet()
-      const ids = stats.bookIds || []
-      S().setActiveBook(ids.length === 1 ? ids[0] : null)
-      window.App.setTab('home')
+      const b = S().books().find(x => x.name === stats.book)
+      if (b) { S().setActiveBook(b.id); window.App.setTab('home') }
     })
     const retry = document.getElementById('jrRetry')
     if (retry) {
@@ -981,7 +818,7 @@ window.Share = (function () {
         const fps = (lastJoin.failedItems || []).map(f => f.fp).filter(Boolean)
         let st2
         try {
-          st2 = await mergeSnapshot(lastJoin.snap, lastJoin.label, lastJoin.sid, lastJoin.uid, { onlyFp: fps })
+          st2 = await mergeSnapshot(lastJoin.snap, lastJoin.label, lastJoin.sid, lastJoin.uid, { onlyFp: fps, code: lastJoin.code })
         } catch (e) {
           retry.disabled = false
           retry.textContent = '重试剩余 ' + stats.failed + ' 笔'
@@ -1013,10 +850,10 @@ window.Share = (function () {
     const n = (r.snap.transactions || []).length
     U().toast('正在导入 ' + n + ' 笔…')
     let stats
-    try { stats = await mergeSnapshot(r.snap, label, r.sid, r.uid, { shareCode: code }) } catch (e) { setErr('合并失败：' + (e.message || '')); return }
+    try { stats = await mergeSnapshot(r.snap, label, r.sid, r.uid, { code: r.code }) } catch (e) { setErr('合并失败：' + (e.message || '')); return }
     if (r.snap && r.snap.balances === false) stats.noBalances = true
     if (window.App && window.App.refresh) window.App.refresh()
-    lastJoin = { snap: r.snap, label: label, sid: r.sid, uid: r.uid, failedItems: stats.failedItems || [] }
+    lastJoin = { snap: r.snap, label: label, sid: r.sid, uid: r.uid, code: r.code, failedItems: stats.failedItems || [] }
     showJoinReport(stats)
     if (silent) U().toast('已刷新：新增 ' + stats.added + ' 笔' + (stats.failed ? '，' + stats.failed + ' 笔失败' : ''))
   }
@@ -1042,9 +879,7 @@ window.Share = (function () {
     cryptoOk, buildCode, parseCode, fmtCode,
     encryptJson, decryptJson,
     buildSnapshot, previewCounts,
-    myShares, joinedShares, publish, revoke, fetchSnapshot, mergeSnapshot,
+    myShares, joinedShares, publish, rotate, revoke, fetchSnapshot, mergeSnapshot,
     openShareCenter, openPublishSheet, openJoinSheet, handleUrlHash,
   }
 })()
-
-

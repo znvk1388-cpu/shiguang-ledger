@@ -52,11 +52,10 @@
     if (/微信|零钱/.test(name)) return '微信'
     if (/支付宝|余额宝|花呗/.test(name)) return '支付宝'
     if (/银行|储蓄|信用|卡/.test(name)) return '银行卡'
-    if (/现金/.test(name)) return '现金'
-    return null
+    return '现金'
   }
 
-  /* map：可选的手动列映射 { hi, date, amount, type, note, account, toAccount, category, order }（列下标）。
+  /* map：可选的手动列映射 { hi, date, amount, type, note, account, category, order }（列下标）。
      任意银行 / 平台的 CSV 只要表头对不上，就走这里（ezBookkeeping 的做法）。 */
   function parse(text, papa, fmt, map) {
     if (!papa || typeof papa.parse !== 'function') throw new Error('CSV 解析组件未加载，请刷新页面后重试')
@@ -81,8 +80,7 @@
       iNote = map.note != null ? map.note : -1
       iAccount = map.account != null ? map.account : -1
       iCategory = map.category != null ? map.category : -1
-      iTo = map.toAccount != null && map.toAccount >= 0 ? map.toAccount : -1
-      iPeer = -1; iTags = -1
+      iTo = -1; iPeer = -1; iTags = -1
       ordCols = map.order != null && map.order >= 0 ? [map.order] : []
       if (!(iDate >= 0) || !(iAmount >= 0)) throw new Error('手动映射缺少日期或金额列')
     } else {
@@ -118,7 +116,7 @@
         .map(name => head.indexOf(name)).filter(i => i >= 0)
     }
     const types = { 支出: 'expense', 收入: 'income', 转账: 'transfer' }
-    if (!app) { types.转出 = 'expense'; types.转入 = 'income'; if (!map || iTo < 0) delete types.转账 }
+    if (!app) { types.转出 = 'expense'; types.转入 = 'income'; delete types.转账 }
     const rows = [], skippedRows = [], reasons = {}, seen = new Set()
     let sameFileDuplicates = 0
     let withOrder = 0
@@ -128,7 +126,7 @@
     }
     for (let i = headerIndex + 1; i < data.length; i++) {
       const cols = data[i]
-      /* 手动映射没有「收支」列时按支出处理，界面在映射处明确告知。 */
+      /* 手动映射可能没有「收支」列：没有就按支出处理，用户可在预览里改 */
       const typeName = iType >= 0 ? clean(cols[iType]) : '支出'
       const type = Object.prototype.hasOwnProperty.call(types, typeName) ? types[typeName] : null
       if (!type) { skip(i + 1, '非收支记录或类型无法识别'); continue }
@@ -137,14 +135,11 @@
       const occurred = parseDate(cols[iDate], fmt)
       if (!occurred) { skip(i + 1, '日期无效'); continue }
       const note = app ? clean(cols[iNote]) : [cols[iNote], cols[iPeer]].map(clean).filter(Boolean).join(' · ')
-      let orderNo = '', orderField = ''
-      for (const idx of ordCols) { const v = clean(cols[idx]); if (v) { orderNo = v; orderField = head[idx]; break } }
-      const rawAccount = clean(cols[iAccount])
-      const guessedAccount = (app || map) ? rawAccount : guessAccount(rawAccount)
+      let orderNo = ''
+      for (const idx of ordCols) { const v = clean(cols[idx]); if (v) { orderNo = v; break } }
       const row = {
-        type, amount: cents / 100, cents, occurred, orderNo, orderField,
-        accountName: (app || map) ? rawAccount : (guessedAccount || rawAccount || '（账单未提供支付方式）'), accountSourceRaw: rawAccount,
-        accountNeedsConfirm: !(app || map) && !guessedAccount,
+        type, amount: cents / 100, cents, occurred, orderNo,
+        accountName: (app || map) ? clean(cols[iAccount]) : guessAccount(clean(cols[iAccount])),
         toAccountName: type === 'transfer' ? clean(cols[iTo]) : null,
         categoryName: clean(cols[iCategory]), note,
         tags: app ? clean(cols[iTags]).split(/\s+/).filter(Boolean) : [],
@@ -155,10 +150,7 @@
       const key = orderNo
         ? 'ord|' + orderNo
         : type + '|' + cents + '|' + fmt.isoDay(occurred) + '|' + note
-      if (seen.has(key)) {
-        if (orderNo) row.fileOrderDuplicate = true
-        else sameFileDuplicates++
-      }
+      if (seen.has(key)) sameFileDuplicates++
       seen.add(key)
       if (orderNo) withOrder++
       rows.push(row)
@@ -185,20 +177,6 @@
   }
   function saveImportCatMap(map) {
     try { localStorage.setItem(CATMAP_KEY, JSON.stringify(map)) } catch (e) { /* 忽略 */ }
-  }
-  const ACCMAP_KEY = 'ledger10_import_accounts_v1'
-  function importIdentity() {
-    const db = S(), state = db.state || {}
-    const id = db.mode === 'cloud' ? state.uid : state.sourceId
-    return id ? JSON.stringify([db.mode, String(id)]) : ''
-  }
-  function importAccountMaps() {
-    try { return JSON.parse(localStorage.getItem(ACCMAP_KEY) || '{}') || {} } catch (e) { return {} }
-  }
-  function mappedAccount(id) {
-    const a = S().allAccounts().find(x => String(x.id) === String(id))
-    if (!a) throw new Error('映射的账户已不存在，请重新选择')
-    return a.id
   }
   function applyRulesToImport(payload) {
     if (!window.Smart) return payload
@@ -272,7 +250,6 @@
     ['note', ['商品', '商品说明', '备注', '摘要', '交易说明', '用途']],
     ['category', ['交易分类', '分类', '类别']],
     ['account', ['收/付款方式', '支付方式', '账户', '卡号', '付款方式']],
-    ['toAccount', ['目标账户', '转入账户', '收款账户']],
     ['order', ['交易单号', '交易订单号', '商户单号', '订单号', '单号']],
   ]
   function guessMap(head) {
@@ -308,16 +285,13 @@
       sel('note', '备注列', '', true) +
       sel('category', '分类列', '', true) +
       sel('account', '账户列', '', true) +
-      sel('toAccount', '转入账户列', '转账时必填', true) +
       sel('order', '交易单号列', '用于去重', true) +
-      '<div class="err" id="cmErr" role="alert"></div><div id="cmDetails"></div>' +
+      '<div class="err" id="cmErr"></div>' +
       '<button class="btn block" id="cmGo">按这个映射导入</button>'
     )
     document.getElementById('cmClose').addEventListener('click', U().closeSheet)
     document.getElementById('cmGo').addEventListener('click', () => {
       const err = document.getElementById('cmErr')
-      const details = document.getElementById('cmDetails')
-      details.innerHTML = ''
       const map = { hi: info.hi }
       document.querySelectorAll('#sheet [data-cm]').forEach(s => { map[s.getAttribute('data-cm')] = Number(s.value) })
       if (!(map.date >= 0) || !(map.amount >= 0)) { err.textContent = '日期和金额是必填的'; return }
@@ -326,7 +300,6 @@
       try { parsed = parseCsvText(text, map) } catch (e) { err.textContent = '解析失败：' + (e.message || ''); return }
       if (!parsed.rows.length) {
         err.textContent = '这个映射没解析出有效账目：' + Object.keys(parsed.report.reasons).map(k => k + ' ' + parsed.report.reasons[k] + ' 条').join('；')
-        details.innerHTML = skippedDetails(parsed.report)
         return
       }
       try { const m = csvMaps(); m[headerSig(info.head)] = map; localStorage.setItem(CSVMAP_KEY, JSON.stringify(m)) } catch (e) { /* 忽略 */ }
@@ -341,29 +314,17 @@
     const opts = options || {}
     const mode = S().mode
     const bookId = S().currentBookId()
-    const owner = importIdentity()
-    const active = () => S().mode === mode && S().currentBookId() === bookId && importIdentity() === owner && (!opts.isActive || opts.isActive())
+    const active = () => S().mode === mode && S().currentBookId() === bookId && (!opts.isActive || opts.isActive())
     /* 这批新落库的账目 id：导入完成后登记进「待确认」队列，
        让用户能像 Copilot 的 Transactions to review 那样过一眼。 */
     const newIds = []
-    let reviewWarning = ''
-    async function registerReview() {
-      if (!newIds.length) return
-      if (!owner || !active() || !window.Lazy) { reviewWarning = '账目已保存，但待确认名单未登记，请在原账本手动核对'; return }
-      try {
-        const m = await window.Lazy.need('review')
-        if (!m || !active()) throw new Error('未能登记')
-        m.add(newIds)
-        newIds.length = 0
-      } catch (e) { reviewWarning = '账目已保存，但待确认名单未登记，请在原账本手动核对' }
-    }
     const summary = () => {
       let ok = 0, pending = 0
       rows.forEach(row => {
         const state = importedRows.get(row)
         if (state && state.done) { ok++; if (state.pending) pending++ }
       })
-      return { ok, pending, remaining: rows.length - ok, stopped: !active(), reviewWarning }
+      return { ok, pending, remaining: rows.length - ok, stopped: !active() }
     }
     for (const r of rows) {
       if (!active()) break
@@ -382,23 +343,15 @@
           }
           /* 云端响应丢失时也用现有操作标记核实，查重失败不会再次提交。 */
           const tracked = mode === 'cloud' && typeof S().hasOp === 'function' && typeof S().opTag === 'function'
-          if (tracked && state.attempted && await S().hasOp('transactions', state.opId)) { r.resultAccountId = state.resultAccountId; state.done = true; return }
+          if (tracked && state.attempted && await S().hasOp('transactions', state.opId)) { state.done = true; return }
           if (!active()) return
-          const accountId = r.accountId != null ? mappedAccount(r.accountId) : await findOrCreateAccount(r.accountName || '')
-          r.resultAccountId = accountId
-          state.resultAccountId = accountId
+          const accountId = await findOrCreateAccount(r.accountName || '')
           if (!active()) return
           let categoryId = r.categoryId || null
           if (!categoryId && !r.skipCat && r.categoryName) categoryId = await findOrCreateCategory(r.categoryName, r.type)
           if (!categoryId && !r.skipCat && !r.categoryName && r.type === 'income') categoryId = await findOrCreateCategory('其他', 'income')
           if (!active()) return
-          /* 转账行缺「转入账户」时明确报错，绝不静默找/建一个「现金」来凑数 ——
-             静默猜账户会直接改动账户余额，用户还以为导入是准的 */
-          if (r.type === 'transfer' && !r.toAccountName) {
-            throw new Error('转账行缺少「转入账户」，请在列映射里指定转入账户列后重新导入')
-          }
-          const toAccountId = r.type === 'transfer'
-            ? (r.toAccountId != null ? mappedAccount(r.toAccountId) : await findOrCreateAccount(r.toAccountName)) : null
+          const toAccountId = r.type === 'transfer' ? await findOrCreateAccount(r.toAccountName || '现金') : null
           if (!active()) return
           const payload = {
             txn_type: r.type, amount: cents / 100, occurred_at: r.occurred,
@@ -422,29 +375,21 @@
       try {
         await state.promise
       } catch (error) {
-        await registerReview()
         const failure = new Error(error.message || '保存失败，请重试')
         failure.importResult = summary()
         throw failure
       } finally { state.promise = null }
     }
-    await registerReview()
+    if (newIds.length && window.Lazy) {
+      try { await window.Lazy.need('review').then(m => m && m.add(newIds)) } catch (e) { /* 忽略 */ }
+    }
     return summary()
   }
 
   /* 兼容旧调用（测试/脚本）：解析后直接落库，返回成功笔数 */
   async function importCsvText(text) {
-    const scopeMode = S().mode, scopeBook = S().currentBookId(), scopeIdentity = importIdentity()
-    const active = () => S().mode === scopeMode && S().currentBookId() === scopeBook && importIdentity() === scopeIdentity
     const parsed = parseCsvText(text)
-    if (parsed.rows.some(r => r.fileOrderDuplicate)) throw new Error('文件内单号重复，请使用导入预览逐笔核对')
-    if (parsed.rows.some(r => r.accountNeedsConfirm)) throw new Error('请在导入预览中确认支付账户')
-    const existing = await detectDuplicates(parsed.rows, scopeBook)
-    if (!active()) throw new Error('账号或账本已切换，请重新导入')
-    if (parsed.rows.some(r => r.orderNo ? existing.ords.has(r.orderNo) : existing.keys.has(r.type + '|' + F().toCents(r.amount) + '|' + F().isoDay(r.occurred) + '|' + (r.note || '')))) {
-      throw new Error('发现疑似重复，请使用导入预览逐笔核对')
-    }
-    const res = await commitRows(parsed.rows, { isActive: active })
+    const res = await commitRows(parsed.rows)
     return res.ok
   }
 
@@ -466,13 +411,7 @@
     const days = rows.map(r => F().isoDay(r.occurred)).sort()
     const keys = new Set()
     const ords = new Set()
-    const keyMatches = new Map(), orderMatches = new Map()
-    if (!days.length) return { keys, ords, keyMatches, orderMatches }
-    const remember = (map, key, txn) => {
-      if (!map.has(key)) map.set(key, [])
-      const list = map.get(key)
-      if (list.length < 3) list.push(txn)
-    }
+    if (!days.length) return { keys, ords }
     const fromDate = new Date(days[0] + 'T00:00:00')
     const toDate = new Date(days[days.length - 1] + 'T00:00:00')
     toDate.setDate(toDate.getDate() + 1)
@@ -482,13 +421,10 @@
       const res = await S().listTransactions({ from, to, limit: 1000, offset })
       if (!res || !Array.isArray(res.rows)) throw new Error('无法完整读取已有账目，请重试')
       res.rows.forEach(t => {
-        if (t.deleted_at) return
         if (String(t.book_id || S().defaultBookId()) !== String(targetBook)) return
         const ord = orderOf(t)
-        if (ord) { ords.add(ord); remember(orderMatches, ord, t) }
-        const key = t.txn_type + '|' + F().toCents(t.amount) + '|' + F().isoDay(t.occurred_at) + '|' + (t.note || '')
-        keys.add(key)
-        remember(keyMatches, key, t)
+        if (ord) ords.add(ord)
+        keys.add(t.txn_type + '|' + F().toCents(t.amount) + '|' + F().isoDay(t.occurred_at) + '|' + (t.note || ''))
       })
       offset += res.rows.length
       if (Number.isFinite(res.total)) {
@@ -497,7 +433,7 @@
       } else if (res.rows.length < 1000) break
       if (offset >= 200000) throw new Error('待核对账目过多，请缩小账单日期范围后导入')
     }
-    return { keys, ords, keyMatches, orderMatches }
+    return { keys, ords }
   }
 
   /* ---------- 导入预览与分类映射 ---------- */
@@ -505,12 +441,12 @@
   async function openImportPreview(parsed, fileName) {
     const rows = parsed.rows
     if (!rows.length) { U().toast('没有可导入的有效账目，请检查解析报告'); return }
-    const scopeMode = S().mode, scopeBook = S().currentBookId(), scopeIdentity = importIdentity()
+    const scopeMode = S().mode, scopeBook = S().currentBookId()
     const loadingActive = () => {
       const s = document.getElementById('sheet')
       return !!document.getElementById('impClose') && !!s &&
         s.getAttribute('aria-hidden') !== 'true' && !s.hasAttribute('inert') &&
-        S().mode === scopeMode && S().currentBookId() === scopeBook && importIdentity() === scopeIdentity
+        S().mode === scopeMode && S().currentBookId() === scopeBook
     }
     U().openSheet(
       '<div class="sheet-head"><span class="sheet-title">检查导入账单</span><button id="impClose" class="btn sm line">关闭</button></div>' +
@@ -527,24 +463,21 @@
     }
     if (!loadingActive()) return
     const esc = F().escapeHtml
-    const displayMoney = value => F().privacy && F().privacy() ? '****' : F().money(F().toCents(value))
     const cnt = { expense: 0, income: 0, transfer: 0 }
     rows.forEach(r => { cnt[r.type] = (cnt[r.type] || 0) + 1 })
 
     let dupCount = 0
+    let ordHit = 0
     rows.forEach(r => {
       const k = r.type + '|' + F().toCents(r.amount) + '|' + F().isoDay(r.occurred) + '|' + (r.note || '')
       /* 有单号就只认单号：同一天两杯同价咖啡不会被误杀，
          备注被改过的同一笔也仍然认得出 */
       if (r.orderNo) {
         r.dup = dupSet.ords.has(r.orderNo)
-        if (!r.dup && r.fileOrderDuplicate) r.dup = true
+        if (r.dup) ordHit++
       } else {
         r.dup = dupSet.keys.has(k)
       }
-      /* 旧记录不保存单号来源，不能确定此前存的是交易号还是商户号。 */
-      r.uncertain = !!r.dup
-      r.matchExamples = r.orderNo ? (dupSet.orderMatches.get(r.orderNo) || []) : (dupSet.keyMatches.get(k) || [])
       if (r.dup) dupCount++
     })
 
@@ -587,27 +520,14 @@
         '<option value="0">不指定（走规则）</option></select></div>'
     }).join('')
 
-    const accountNames = Array.from(new Set(rows.flatMap(r => [r.accountName, r.toAccountName]).filter(Boolean)))
-    const savedAccounts = scopeIdentity ? (importAccountMaps()[scopeIdentity] || {}) : {}
-    const accountRows = accountNames.map((name, i) => {
-      const saved = Object.prototype.hasOwnProperty.call(savedAccounts, name) ? savedAccounts[name] : null
-      const missing = saved != null && !S().allAccounts().some(a => String(a.id) === String(saved))
-      const required = rows.some(r => r.accountName === name && r.accountNeedsConfirm)
-      const options = S().allAccounts().map(a => '<option value="' + esc(String(a.id)) + '"' +
-        (saved != null && String(saved) === String(a.id) ? ' selected' : '') + '>' + esc(a.name) + '</option>').join('')
-      return '<label class="row small" style="gap:8px;margin-bottom:8px"><span class="grow">' + esc(name) +
-        '</span><select class="select" data-account-map="' + i + '"' + (required ? ' data-account-required="true"' : '') + '>' +
-        (missing ? '<option value="__missing__" selected disabled>原映射账户已不存在，请重新选择</option>' : '') +
-        '<option value="">' + (required ? '请选择实际账户' : '按名称匹配或创建') + '</option>' + options + '</select></label>'
-    }).join('')
     const preview = rows.slice(0, 20).map(r => {
       const color = r.type === 'income' ? 'var(--income)' : r.type === 'transfer' ? 'var(--transfer)' : 'var(--expense)'
       const sign = r.type === 'income' ? '+' : r.type === 'transfer' ? '⇄' : '-'
       return '<div class="list-item" style="padding:9px 12px">' +
         '<div class="grow"><div class="small ellipsis">' + esc(r.note || r.categoryName || '（无备注）') + '</div>' +
         '<div class="tiny muted">' + r.occurred.slice(0, 10) + ' · ' + esc(r.accountName || '—') + ' · ' + esc(r.categoryName || '未分类') + '</div></div>' +
-        (r.dup ? '<span class="pill pill-exp">' + (r.uncertain ? (r.fileOrderDuplicate ? '文件内单号重复' : '疑似重复') : '单号重复') + '</span>' : '') +
-        '<span class="num small" style="color:' + color + '">' + sign + displayMoney(r.amount) + '</span>' +
+        (r.dup ? '<span class="pill pill-exp">重复</span>' : '') +
+        '<span class="num small" style="color:' + color + '">' + sign + F().money(F().toCents(r.amount)) + '</span>' +
         '</div>'
     }).join('')
 
@@ -615,34 +535,20 @@
       '<div class="sheet-head"><span class="sheet-title">导入预览</span><button id="impClose" class="btn sm line">关闭</button></div>' +
       '<div class="small muted" style="margin-bottom:10px">' + esc(fileName || '账单文件') + ' · 共解析 ' + rows.length +
       ' 笔：支出 ' + cnt.expense + ' · 收入 ' + cnt.income + (cnt.transfer ? ' · 转账 ' + cnt.transfer : '') +
-      (dupCount ? ' · <b style="color:var(--warn)">疑似重复 ' + dupCount + ' 笔（默认跳过，可逐笔选择导入）</b>' : '') + '</div>' +
+      (dupCount ? ' · <b style="color:var(--warn)">疑似重复 ' + dupCount + ' 笔（将跳过）</b>' : '') + '</div>' +
       /* 幂等说明：让用户知道「再导一次不会多」是有依据的，而不是靠运气 */
       (parsed.report && parsed.report.withOrder
         ? '<div class="small muted" style="margin:-4px 0 8px">其中 ' + parsed.report.withOrder +
-          ' 笔带单号，按单号核对；其余按日期+金额+备注核对。</div>'
+          ' 笔带交易单号，按单号核对' + (ordHit ? '（已跳过 ' + ordHit + ' 笔之前导过的）' : '') + '；其余按日期+金额+备注核对。</div>'
         : '') +
       (parsed.report && parsed.report.skipped
         ? '<div class="card small">已跳过 ' + parsed.report.skipped + ' 条：' +
-          esc(Object.keys(parsed.report.reasons).map(reason => reason + ' ' + parsed.report.reasons[reason] + ' 条').join('；')) +
-          ((parsed.report.skippedRows || []).length
-            ? '<details><summary>查看跳过的记录编号和原因</summary>' +
-              parsed.report.skippedRows.slice(0, 50).map(item => '<div>第 ' + esc(String(item.record)) + ' 条：' + esc(item.reason) + '</div>').join('') +
-              (parsed.report.skippedRows.length > 50 ? '<div>仅显示前 50 条，请按原因检查原文件。</div>' : '') + '</details>' : '') + '</div>' : '') +
+          esc(Object.keys(parsed.report.reasons).map(reason => reason + ' ' + parsed.report.reasons[reason] + ' 条').join('；')) + '</div>' : '') +
       (parsed.report && parsed.report.sameFileDuplicates
         ? '<div class="card small" style="color:var(--warn)">同文件内有 ' + parsed.report.sameFileDuplicates +
         ' 笔与其他记录的日期、类型、金额、备注相同。请核对原账单；这些记录仍会保留导入。</div>' : '') +
-      (dupCount ? '<div class="card"><b>疑似重复：逐笔决定是否导入</b><div class="small muted">无单号的记录按日期、金额和备注推测；单号可能对应不同记录，请核对。</div>' +
-        rows.map((r, i) => r.uncertain ? '<div><label class="list-item"><input type="checkbox" data-import-uncertain="' + i + '"><span class="grow small">' +
-          (r.fileOrderDuplicate ? '文件内单号重复 · ' : '') + esc(F().isoLocal(r.occurred).slice(0, 16).replace('T', ' ')) +
-          ' · ' + esc(r.accountName || '未指定账户') + ' · ' + esc(r.note || '无备注') +
-          (r.orderNo ? ' · 单号 ' + esc(r.orderNo) : '') + ' · ' + displayMoney(r.amount) + ' · 仍要导入</span></label>' +
-          (r.matchExamples.length ? '<details class="small" style="padding:0 12px 10px"><summary>查看匹配的已有账目（最多 3 笔）</summary>' +
-            r.matchExamples.map(t => '<div class="small muted">' + esc(String(t.occurred_at || '').slice(0, 16).replace('T', ' ')) +
-              ' · ' + esc(({ expense: '支出', income: '收入', transfer: '转账' })[t.txn_type] || '未知类型') +
-              ' · ' + esc(S().accountName ? (S().accountName(t.account_id) || '未指定账户') : '未指定账户') +
-              ' · ' + esc(t.note || '无备注') + ' · ' + displayMoney(t.amount) + '</div>').join('') + '</details>' : '') + '</div>' : '').join('') + '</div>' : '') +
       '<p class="small muted">目标账本：<b>' + esc(S().bookName(scopeBook) || '默认账本') + '</b>。CSV 中的账本列仅供参考，本次全部写入此账本。</p>' +
-      '<p class="small muted">开始导入后，本次映射和选择将锁定；若需修改，请关闭后重新导入并核对。关闭面板会停止后续记录，正在保存的一笔可能完成；本面板重试不会重复写入已成功记录。</p>' +
+      '<p class="small muted">导入中关闭面板会停止后续记录；正在保存的一笔可能完成。已成功记录不会在本面板重试时重复写入。</p>' +
       (autoMapped.length
         ? '<div class="card"><div class="small muted">已按上次记住的映射自动归类 ' + autoMapped.length + ' 个分类：' +
           esc(autoMapped.slice(0, 8).join('、')) + (autoMapped.length > 8 ? ' 等' : '') + '</div></div>'
@@ -656,7 +562,6 @@
           '<span class="tiny muted">' + unknownList.length + ' 个未识别</span></div>' +
           '<div class="small muted" style="margin-bottom:8px">这些分类账本里还没有，选一个已有分类即可归类。</div>' + mapRows + '</div>'
         : '<div class="card"><div class="small muted">分类都能对上，无需映射。</div></div>') +
-      (accountRows ? '<div class="card"><b>账户映射</b><p class="small muted">选择已有账户可避免为支付方式创建新账户；映射仅在当前账号或本机账本记住。</p>' + accountRows + '</div>' : '') +
       '<div class="card" style="padding:0">' +
       '<div class="list-item" style="background:var(--bg)"><div class="grow small muted">前 ' + Math.min(20, rows.length) + ' 笔预览</div></div>' +
       preview + '</div>' +
@@ -668,59 +573,19 @@
       const s = document.getElementById('sheet')
       return !!document.getElementById('impRun') && !!s &&
         s.getAttribute('aria-hidden') !== 'true' && !s.hasAttribute('inert') &&
-        S().mode === scopeMode && S().currentBookId() === scopeBook && importIdentity() === scopeIdentity
+        S().mode === scopeMode && S().currentBookId() === scopeBook
     }
     const runButton = document.getElementById('impRun'), closeButton = document.getElementById('impClose'), errorBox = document.getElementById('impErr')
     let running = false
-    const updateRun = () => {
-      const missing = Array.from(document.querySelectorAll('#sheet [data-account-map]')).some(box => {
-        const name = accountNames[Number(box.getAttribute('data-account-map'))]
-        const selected = rows.filter(r => !r.dup && (r.accountName === name || r.toAccountName === name))
-        return selected.length > 0 && (box.value === '__missing__' ||
-          (!box.value && selected.some(r => r.accountName === name && r.accountNeedsConfirm)))
-      })
-      runButton.disabled = rows.length === dupCount || missing
-      runButton.textContent = '确认导入 ' + (rows.length - dupCount) + ' 笔'
-    }
-    document.querySelectorAll('#sheet [data-account-map]').forEach(box => box.addEventListener('change', updateRun))
-    updateRun()
-    document.querySelectorAll('#sheet [data-import-uncertain]').forEach(box => {
-      box.addEventListener('change', () => {
-        const row = rows[Number(box.getAttribute('data-import-uncertain'))]
-        row.dup = !box.checked
-        dupCount = rows.filter(r => r.dup).length
-        updateRun()
-      })
-    })
+    if (rows.length === dupCount) runButton.disabled = true
     closeButton.addEventListener('click', U().closeSheet)
     runButton.addEventListener('click', async () => {
       if (running || runButton.disabled || !isActive()) return
       running = true
       runButton.disabled = true
-      document.querySelectorAll('#sheet [data-import-uncertain], #sheet [data-account-map], #sheet [data-map]').forEach(box => { box.disabled = true })
       runButton.textContent = '导入中…'
       errorBox.textContent = ''
       try {
-        const selectedAccounts = Object.create(null)
-        document.querySelectorAll('#sheet [data-account-map]').forEach(sel => {
-          const name = accountNames[Number(sel.getAttribute('data-account-map'))]
-          if (sel.value && sel.value !== '__missing__' && rows.some(r => !r.dup && (r.accountName === name || r.toAccountName === name))) {
-            selectedAccounts[name] = mappedAccount(sel.value)
-          }
-        })
-        rows.forEach(r => {
-          r.accountId = selectedAccounts[r.accountName] ?? null
-          r.toAccountId = selectedAccounts[r.toAccountName] ?? null
-        })
-        if (scopeIdentity) {
-          const all = importAccountMaps()
-          const remembered = Object.assign(Object.create(null), all[scopeIdentity] || {})
-          accountNames.forEach(name => {
-            if (rows.some(r => !r.dup && (r.accountName === name || r.toAccountName === name))) delete remembered[name]
-          })
-          all[scopeIdentity] = Object.assign(remembered, selectedAccounts)
-          try { localStorage.setItem(ACCMAP_KEY, JSON.stringify(all)) } catch (e) { /* 映射未保存不影响本次导入 */ }
-        }
         /* 应用用户选择的分类映射，并把选择记住，下次导入自动套用 */
         const learned = importCatMap()
         const userMapped = {}
@@ -759,7 +624,7 @@
         if (!isActive()) return
         const progress = error.importResult || { ok: 0, remaining: rows.filter(r => !r.dup).length }
         errorBox.textContent = '已成功 ' + progress.ok + ' 笔，剩余 ' + progress.remaining +
-          ' 笔未完成：' + (error.message || '请重试') + '。重试只处理未成功记录。' + (progress.reviewWarning ? ' ' + progress.reviewWarning : '')
+          ' 笔未完成：' + (error.message || '请重试') + '。重试只处理未成功记录。'
         runButton.disabled = false
         runButton.textContent = '重试剩余 ' + progress.remaining + ' 笔'
       } finally { running = false }
@@ -771,9 +636,7 @@
     const esc = F().escapeHtml
     const byAcc = {}
     list.forEach(r => {
-      const source = r.accountSourceRaw != null ? (r.accountSourceRaw || '账单未提供支付方式') : (r.accountName || '未指定账户')
-      const target = S().allAccounts().find(a => String(a.id) === String(r.resultAccountId))
-      const k = source + ' → ' + (target ? target.name : (r.resultAccountId == null ? '未指定账户' : '账户待核对'))
+      const k = r.accountName || '未指定账户'
       byAcc[k] = (byAcc[k] || 0) + 1
     })
     const accRows = Object.keys(byAcc).sort((a, b) => byAcc[b] - byAcc[a])
@@ -794,10 +657,9 @@
       '<div style="font-size:38px">' + ic('check') + '</div>' +
       '<div style="font-weight:700;margin-top:2px">共解析 ' + parsedTotal + ' 笔账单</div></div>' +
       '<div class="row" style="gap:8px">' + stats + '</div>' +
-      (res.reviewWarning ? '<div class="card small">' + esc(res.reviewWarning) + '</div>' : '') +
       (accRows
         ? '<div class="card"><div class="between" style="margin-bottom:6px"><b>按账户分布</b>' +
-          '<span class="tiny muted">来源 → 实际入账账户</span></div>' + accRows + '</div>'
+          '<span class="tiny muted">已按支付方式自动匹配</span></div>' + accRows + '</div>'
         : '') +
       (autoMapped.length
         ? '<div class="card"><div class="small muted">其中 ' + autoMapped.length +
@@ -839,27 +701,83 @@
     } catch (e) { U().toast('导出失败：' + (e.message || '')) }
   }
 
+  /* ---------- 读文件：先按 UTF-8 严格解码，失败再按 GBK ----------
+     微信导出的 csv 是 UTF-8，支付宝导出的是 GB18030。以前一律 file.text()
+     等于把支付宝账单读成乱码 —— 用户看到的是「有文件但一笔都没导进来」。 */
+  async function readBillFile(file) {
+    const buf = await file.arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch (e) {
+      try { return new TextDecoder('gbk').decode(bytes) } catch (e2) { return new TextDecoder('utf-8').decode(bytes) }
+    }
+  }
+
+  /* ---------- 一段文本 → 预览（文件与粘贴共用） ---------- */
+  async function runParsedText(text, fileName) {
+    if (!String(text == null ? '' : text).trim()) { U().toast('先粘贴账单内容'); return }
+    let saved = null
+    try {
+      const info = window.Papa ? peekHeader(text, window.Papa) : null
+      if (info) saved = csvMaps()[headerSig(info.head)] || null
+    } catch (e) { saved = null }
+    try {
+      const parsed = parseCsvText(text, saved)
+      if (!parsed.rows.length) {
+        U().toast('没有有效账目；' + Object.keys(parsed.report.reasons).map(reason => reason + ' ' + parsed.report.reasons[reason] + ' 条').join('；'))
+        return
+      }
+      await openImportPreview(parsed, fileName)
+    } catch (e) {
+      /* 表头对不上不是错误，是一次「让用户自己指路」的机会 */
+      if (e && e.code === 'NEED_MAP') { openColumnMap(text, fileName, e.message); return }
+      U().toast('导入失败：' + (e.message || ''))
+    }
+  }
+
+  /* ---------- 账单导入向导 ----------
+     真正卡住用户的是「账单去哪下载」，不是解析。把两家平台的路径写清楚，
+     再给「粘贴」这条不用翻邮箱的近路。全程本机解析，不联网。 */
+  function openImportGuide() {
+    const esc = F().escapeHtml
+    /* 序号不是可点元素，别用 .chip —— 触屏规则会把 chip 撑到 40px，四步下来太占高度 */
+    const li = (n, t) => '<div class="row" style="gap:8px;margin-bottom:6px;align-items:flex-start">' +
+      '<span class="num" style="flex:none;width:16px;text-align:right;color:var(--sub);font-size:12px">' + n + '</span>' +
+      '<span class="small" style="min-width:0">' + t + '</span></div>'
+    U().openSheet(
+      '<div class="sheet-head"><span class="sheet-title">导入微信 / 支付宝账单</span><button id="igClose" class="btn sm line">关闭</button></div>' +
+      '<p class="small muted">账单在 App 里就能自己下载，不用授权、不用登录。文件只在本机解析，不会上传到任何服务器。</p>' +
+      '<div class="card">' +
+      '<div class="between" style="margin-bottom:8px"><b>微信支付</b><span class="tiny muted">导出 csv</span></div>' +
+      li('1', '微信 → 我 → 服务 → 钱包 → 右上角「账单」') +
+      li('2', '右上角「常见问题」→「下载账单」') +
+      li('3', '选「用于个人对账」，挑时间范围（最长一年），填邮箱') +
+      li('4', '邮箱收到压缩包，解压得到 <b>.csv</b>；解压密码在微信的下载通知里') +
+      '</div>' +
+      '<div class="card">' +
+      '<div class="between" style="margin-bottom:8px"><b>支付宝</b><span class="tiny muted">导出 csv</span></div>' +
+      li('1', '支付宝 → 我的 → 账单 → 右上角「…」') +
+      li('2', '选「开具交易流水证明」→「用于个人对账」') +
+      li('3', '挑时间范围，填邮箱，会收到一个 zip') +
+      li('4', '解压后选里面的 <b>.csv</b>（是 GBK 编码，已经能自动认）') +
+      '</div>' +
+      '<button class="btn block" id="igFile">选择账单文件</button>' +
+      '<details style="margin-top:10px"><summary class="small muted">不想翻邮箱？直接粘贴表格内容</summary>' +
+      '<div class="field" style="margin-top:8px"><label for="igText">账单内容</label>' +
+      '<textarea id="igText" class="textarea" rows="5" placeholder="把账单内容选中复制后粘到这里，第一行要含表头（如 交易时间,收/支,金额(元)）"></textarea></div>' +
+      '<button class="btn line block" id="igPaste">解析粘贴的内容</button></details>' +
+      '<p class="hint">导进来先看预览，确认才写入。同一份账单重复导入不会产生重复账目。</p>'
+    )
+    document.getElementById('igClose').addEventListener('click', U().closeSheet)
+    document.getElementById('igFile').addEventListener('click', importCsv)
+    document.getElementById('igPaste').addEventListener('click', () => {
+      const ta = document.getElementById('igText')
+      runParsedText(ta ? ta.value : '', '粘贴的账单')
+    })
+  }
+
   /* ---------- 导入入口：选文件 → 解析 → 预览 ---------- */
-  function skippedDetails(report) {
-    const esc = F().escapeHtml
-    const rows = (report && report.skippedRows) || []
-    if (!rows.length) return '<p class="small muted">文件中没有可解析的数据行，请检查表头和内容。</p>'
-    return '<div class="card small"><b>跳过的记录</b>' +
-      rows.slice(0, 50).map(item => '<div>第 ' + esc(String(item.record)) + ' 条：' + esc(item.reason) + '</div>').join('') +
-      (rows.length > 50 ? '<div>仅显示前 50 条，请按原因检查原文件。</div>' : '') + '</div>'
-  }
-
-  function showEmptyImport(report, fileName) {
-    const esc = F().escapeHtml
-    const reasons = Object.keys(report.reasons || {}).map(k => esc(k) + ' ' + report.reasons[k] + ' 条').join('；')
-    U().openSheet('<div class="sheet-head"><span class="sheet-title">没有可导入的账目</span><button id="emptyImportClose" class="btn sm line">关闭</button></div>' +
-      '<p class="small">' + esc(fileName || '账单文件') + ' 中没有有效账目，未写入任何数据。</p>' +
-      (reasons ? '<p class="small muted">' + reasons + '</p>' : '') + skippedDetails(report) +
-      '<button class="btn block" id="emptyImportAgain">选择其他账单</button>')
-    document.getElementById('emptyImportClose').addEventListener('click', U().closeSheet)
-    document.getElementById('emptyImportAgain').addEventListener('click', () => { U().closeSheet(); importCsv() })
-  }
-
   function importCsv() {
     const input = document.createElement('input')
     input.type = 'file'
@@ -871,25 +789,8 @@
       input.remove()
       if (!file) return
       let text = ''
-      try {
-        text = await file.text()
-        /* 之前对过的表头 → 自动套用，不用再点一遍 */
-        let saved = null
-        try {
-          const info = window.Papa ? peekHeader(text, window.Papa) : null
-          if (info) saved = csvMaps()[headerSig(info.head)] || null
-        } catch (e) { saved = null }
-        const parsed = parseCsvText(text, saved)
-        if (!parsed.rows.length) {
-          showEmptyImport(parsed.report, file.name)
-          return
-        }
-        await openImportPreview(parsed, file.name)
-      } catch (e) {
-        /* 表头对不上不是错误，是一次「让用户自己指路」的机会 */
-        if (e && e.code === 'NEED_MAP') { openColumnMap(text, file.name, e.message); return }
-        U().toast('导入失败：' + (e.message || ''))
-      }
+      try { text = await readBillFile(file) } catch (e) { U().toast('读不了这个文件：' + (e.message || '')); return }
+      await runParsedText(text, file.name)
     })
     input.click()
   }
@@ -898,5 +799,6 @@
     parse, amountCents, parseDate,
     importCsv, exportCsv, parseCsvText, importCsvText, openColumnMap, peekHeader,
     commitRows, openImportPreview, detectDuplicates,
+    openImportGuide, runParsedText, readBillFile,
   }
 })

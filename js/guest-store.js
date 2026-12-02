@@ -3,53 +3,9 @@ window.GuestStore = (function () {
   const idb = window.Idb
   const F = window.Fmt
 
-  const state = { uid: 'guest', sourceId: '', accounts: [], categories: [], budgets: [], books: [], goals: [], bookId: null, ready: false }
+  const state = { uid: 'guest', accounts: [], categories: [], budgets: [], books: [], goals: [], bookId: null, ready: false }
 
   function unwrap(v) { return v }
-
-  function newSourceId() {
-    const c = window.crypto
-    if (c && c.randomUUID) return c.randomUUID()
-    if (c && c.getRandomValues) return Array.from(c.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
-    return 'guest-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
-  }
-  async function sourceId() {
-    let row = await idb.get('metadata', 'source')
-    if (!row) {
-      const value = newSourceId()
-      try { await idb.add('metadata', { id: 'source', value }); row = { value } }
-      catch (e) { row = await idb.get('metadata', 'source'); if (!row) throw e }
-    }
-    state.sourceId = row.value
-    return row.value
-  }
-
-  /* 旧 JSON 没有来源 UUID；同一份内容重复恢复必须得到相同来源，避免再次
-     迁移时把原来导入过的账目当成新账。时间戳属于导出信封，不属于数据身份。 */
-  async function legacySourceId(data) {
-    function stableJson(value) {
-      if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']'
-      if (value && typeof value === 'object') {
-        if (typeof Blob !== 'undefined' && value instanceof Blob) return JSON.stringify({ size: value.size, type: value.type })
-        return '{' + Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => JSON.stringify(k) + ':' + stableJson(value[k])).join(',') + '}'
-      }
-      return JSON.stringify(value)
-    }
-    const content = { ...data }
-    delete content.exportedAt
-    delete content.sourceId
-    const text = stableJson(content)
-    if (window.crypto && window.crypto.subtle && typeof TextEncoder !== 'undefined') {
-      const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-      return 'legacy-' + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')
-    }
-    let a = 0x811c9dc5, b = 0x9e3779b9
-    for (let i = 0; i < text.length; i++) {
-      a = Math.imul(a ^ text.charCodeAt(i), 16777619)
-      b = Math.imul(b ^ text.charCodeAt(i), 2246822519)
-    }
-    return 'legacy-' + (a >>> 0).toString(16) + '-' + (b >>> 0).toString(16) + '-' + text.length
-  }
 
   /* ---------- 交易行内存缓存 ----------
      统计页一屏要跑 4~5 次聚合，每次都得 idb.getAll 一遍，3000 笔就是 15ms/次。
@@ -57,9 +13,6 @@ window.GuestStore = (function () {
      任何写入（新增/修改/软删/恢复/清空/导入）立即失效。
      行数超过 2 万就不缓存，避免大账本吃内存。 */
   const CACHE_MAX = 20000
-  /* 一次读全量的硬上限：与云端 store.js 的 ROW_CAP 保持一致，
-     超过时报错而不是切片截断（截断会让导出的 CSV 静默少数据）。 */
-  const ROW_CAP = 100000
   let txnCache = null
   function invalidateTxnCache() { txnCache = null }
   async function allTxns() {
@@ -71,7 +24,6 @@ window.GuestStore = (function () {
 
   async function init() {
     state.uid = 'guest'
-    await sourceId()
     invalidateTxnCache()
     const [a, c, b, bk, g] = await Promise.all([
       idb.all('accounts'), idb.all('categories'), idb.all('budgets'), idb.all('books'), idb.all('goals'),
@@ -112,9 +64,7 @@ window.GuestStore = (function () {
     const b = state.books.find(x => x.id === id)
     if (b) { Object.assign(b, patch); await idb.put('books', b) }
   }
-  /* 删除账本：其下数据转移到剩余的第一个账本。
-     转移后复核四张子表不再有挂在旧账本下的行，有任何残留即中止删除 ——
-     宁可让用户重试，也不能删了账本让预算/账目变成谁都看不见的孤儿。 */
+  /* 删除账本：其下数据转移到剩余的第一个账本 */
   async function deleteBook(id) {
     if (state.books.length <= 1) throw new Error('至少保留一个账本')
     const target = state.books.find(b => b.id !== id)
@@ -125,17 +75,10 @@ window.GuestStore = (function () {
         if (r.book_id === id) { r.book_id = target.id; await idb.put(store, r) }
       }
     }
-    await move('transactions')
+    try { await move('transactions') } finally { invalidateTxnCache() }
     await move('budgets')
     await move('recurring')
     await move('goals')
-    const leftovers = [
-      (await idb.all('transactions')).some(r => r.book_id === id),
-      (await idb.all('budgets')).some(r => r.book_id === id),
-      (await idb.all('recurring')).some(r => r.book_id === id),
-      (await idb.all('goals')).some(r => r.book_id === id),
-    ].some(Boolean)
-    if (leftovers) throw new Error('账本下还有数据未能转移，已中止删除，请重试')
     await idb.del('books', id)
     state.books = state.books.filter(x => x.id !== id)
     state.budgets = await idb.all('budgets')
@@ -163,13 +106,10 @@ window.GuestStore = (function () {
     await idb.del('goals', id)
     state.goals = state.goals.filter(x => x.id !== id)
   }
-  /* 存入/取出：delta 为元，可正可负。baseSaved 是调用时刻的余额快照，
-     云端侧用它做「值没变才写」的条件更新实现幂等重试；游客侧本机写入无重试，直接用当前值。 */
-  async function goalDeposit(id, delta, baseSaved) {
+  async function goalDeposit(id, delta) {
     const g = state.goals.find(x => x.id === id)
     if (!g) throw new Error('目标不存在')
-    const base = baseSaved != null ? Number(baseSaved) : Number(g.saved_amount)
-    const next = Math.max(0, base + Number(delta))
+    const next = Math.max(0, Number(g.saved_amount) + Number(delta))
     await updateGoal(id, { saved_amount: next, done: next >= Number(g.target_amount) })
     return next
   }
@@ -243,17 +183,6 @@ window.GuestStore = (function () {
     state.categories.push(c)
     return c
   }
-  /* 与云端 updateCategory 对齐：只改可改字段，id/created_at 不接受外部覆盖 */
-  async function updateCategory(id, patch) {
-    const c = state.categories.find(x => String(x.id) === String(id))
-    if (!c) return null
-    const p = Object.assign({}, patch)
-    delete p.id
-    delete p.created_at
-    Object.assign(c, p)
-    await idb.put('categories', c)
-    return c
-  }
   async function deleteCategory(id) {
     await idb.del('categories', id)
     state.categories = state.categories.filter(x => x.id !== id)
@@ -272,7 +201,9 @@ window.GuestStore = (function () {
     const accs = state.accounts.filter(a => a.id === t.account_id || a.id === t.to_account_id)
     if (accs.some(a => String(a.name || '').toLowerCase().indexOf(low) >= 0)) return true
     const amt = Number(kw.replace(/[¥￥,，\s]/g, ''))
-    if (isFinite(amt) && amt > 0 && Math.abs(Number(t.amount) - amt) < 0.005) return true
+    /* 金额按精确值命中，和云端 buildTxnQuery 的 amount.eq.<值> 完全一致：
+       以前这里留了 0.005 容差，同一句「搜 35」在游客与登录态会搜出不同结果。 */
+    if (isFinite(amt) && amt > 0 && Number(t.amount) === amt) return true
     return false
   }
 
@@ -307,13 +238,6 @@ window.GuestStore = (function () {
     const total = rows.length
     const limit = o.limit || 200
     const offset = o.offset || 0
-    /* 与云端 listTransactions 对齐：调用方要「全部」却撞到上限时抛错而不是静默截断。
-       游客端以前直接切片，导出的 CSV 少数据也没人知道。 */
-    if (limit >= ROW_CAP && total > offset + limit) {
-      const e = new Error('账目数量超过 ' + ROW_CAP + ' 条，本次读取不完整，请缩小范围后重试')
-      e.code = 'TOO_MANY_ROWS'
-      throw e
-    }
     return { rows: rows.slice(offset, offset + limit), total }
   }
 
@@ -325,24 +249,7 @@ window.GuestStore = (function () {
 
   async function getTransaction(id) { return idb.get('transactions', id) }
 
-  function checkTransferCurrency(row) {
-    if (row.txn_type !== 'transfer') return
-    const from = row.account_id == null ? null : state.accounts.find(a => String(a.id) === String(row.account_id))
-    const to = row.to_account_id == null ? null : state.accounts.find(a => String(a.id) === String(row.to_account_id))
-    if (!from || !to) {
-      const error = new Error('请选择有效的转出和转入账户')
-      error.code = 'TRANSFER_ACCOUNT_REQUIRED'
-      throw error
-    }
-    if (String(from.currency || 'CNY').toUpperCase() !== String(to.currency || 'CNY').toUpperCase()) {
-      const error = new Error('暂不支持跨币种转账，请选择同币种账户')
-      error.code = 'CROSS_CURRENCY_TRANSFER'
-      throw error
-    }
-  }
-
   async function addTransaction(t) {
-    checkTransferCurrency(t)
     t.created_at = F.iso(new Date())
     t.updated_at = t.created_at
     t.reimbursable = !!t.reimbursable
@@ -356,7 +263,6 @@ window.GuestStore = (function () {
   async function updateTransaction(id, patch) {
     const t = await idb.get('transactions', id)
     if (!t) return null
-    checkTransferCurrency(Object.assign({}, t, patch))
     Object.assign(t, patch, { updated_at: F.iso(new Date()) })
     await idb.put('transactions', t)
     invalidateTxnCache()
@@ -379,12 +285,13 @@ window.GuestStore = (function () {
     return true
   }
   async function purgeTransaction(id) {
-    const meta = await attMeta()
-    const atts = meta.filter(a => a.transaction_id === id)
-    for (const a of atts) await idb.del('attachments', a.id)
+    const atts = (await idb.all('attachments')).filter(a => a.transaction_id === id)
+    for (const a of atts) {
+      await idb.del('attachments', a.id)
+      try { await idb.del('attachment_blobs', a.id) } catch (e) { /* 忽略：老库没有这张表 */ }
+    }
     await idb.del('transactions', id)
     invalidateTxnCache()
-    invalidateAttCache()
     return true
   }
 
@@ -409,27 +316,16 @@ window.GuestStore = (function () {
   }
   async function deleteTemplate(id) { await idb.del('templates', id) }
 
-  /* ---------- 附件（Blob 存本机） ----------
-     元数据常驻内存缓存，Blob 按需取：旧实现每次列表/统计都 getAll('attachments')，
-     几百 MB 照片整个读进内存只为拿 file_name/size_bytes。这里只在会话首次读全表，
-     之后增删时同步维护缓存；图片真正要显示时才按 id 取 Blob（见 imageUrl）。 */
-  let attCache = null
-  function invalidateAttCache() { attCache = null }
-  async function attMeta() {
-    if (attCache) return attCache
-    const all = await idb.all('attachments')
-    attCache = all.map(a => ({
-      id: a.id, transaction_id: a.transaction_id, file_name: a.file_name || '',
-      size_bytes: Number(a.size_bytes) || 0, content_type: a.content_type || '', created_at: a.created_at || '',
-    }))
-    return attCache
-  }
-
+  /* ---------- 附件（元数据与 Blob 分表，评审 3.5-1） ----------
+     表结构：attachments 只存元数据（transaction_id / file_name / size_bytes / content_type），
+     attachment_blobs 按同一个 id 存图片本身。
+     好处：列表、空间统计、导出 CSV 都只碰元数据，不再把几百 MB 照片读进内存。
+     读取端两条路都认：新行没有 blob 字段，老行（升级未跑完）还带着 blob。 */
   async function listAttachments(txnIds) {
     if (!txnIds || !txnIds.length) return {}
-    const meta = await attMeta()
+    const all = await idb.all('attachments')
     const map = {}
-    meta.forEach(a => {
+    all.forEach(a => {
       if (txnIds.indexOf(a.transaction_id) < 0) return
       ;(map[a.transaction_id] = map[a.transaction_id] || []).push(a)
     })
@@ -442,22 +338,25 @@ window.GuestStore = (function () {
     for (const f of files) {
       const row = {
         transaction_id: txnId,
-        blob: f.blob,
         file_name: f.name || '',
         size_bytes: f.size || (f.blob ? f.blob.size : 0),
         content_type: f.type || (f.blob ? f.blob.type : 'image/jpeg'),
         created_at: F.iso(new Date()),
       }
       row.id = await idb.add('attachments', row)
+      if (f.blob) {
+        /* blob 写失败就把元数据行撤回，别留下一条点开是空图的记录 */
+        try { await idb.put('attachment_blobs', { id: row.id, blob: f.blob }) }
+        catch (e) { try { await idb.del('attachments', row.id) } catch (e2) { /* 忽略 */ } throw e }
+      }
       out.push(row)
-      invalidateAttCache()
     }
     return out
   }
 
   async function removeAttachment(id) {
     await idb.del('attachments', id)
-    invalidateAttCache()
+    try { await idb.del('attachment_blobs', id) } catch (e) { /* 忽略：老库没有这张表 */ }
   }
 
   async function uploadImage(file) {
@@ -465,11 +364,10 @@ window.GuestStore = (function () {
     return { blob, size: blob.size, name: file.name || 'photo.jpg', type: blob.type || 'image/jpeg' }
   }
 
-  /* 文件柜（v1.15）：不挂账的文档用 transaction_id = null 存同一张表，不改表结构。
-     返回元数据行（不含 Blob），预览走 imageUrl 懒取。 */
+  /* 文件柜（v1.15）：不挂账的文档用 transaction_id = null 存同一张表，不改表结构 */
   async function listAllAttachments() {
-    const meta = await attMeta()
-    return meta.slice().sort((x, y) => x.id - y.id)
+    const all = await idb.all('attachments')
+    return all.slice().sort((x, y) => x.id - y.id)
   }
 
   /* 通用文件上传：图片压成 JPEG，PDF/文档按原样存 */
@@ -478,21 +376,32 @@ window.GuestStore = (function () {
     return { blob: file, size: file.size, name: file.name || 'file', type: file.type || 'application/octet-stream' }
   }
 
+  /* 本机图片的 objectURL 缓存：必须有上限，否则翻一遍凭证相册就是几百份 Blob 常驻内存。
+     超过上限就回收最早创建的那一条（旧图会重新生成 URL，代价只是再解析一次）。
+     v4 起 blob 单独放 attachment_blobs，这里按 id 现取现用，取不到再退回行内的老字段。 */
   const urlCache = new Map()
+  const URL_MAX = 40
   async function imageUrl(att) {
-    if (!att) return ''
-    if (att.blob) {
-      let url = urlCache.get(att.id)
-      if (!url) { url = URL.createObjectURL(att.blob); urlCache.set(att.id, url) }
-      return url
+    if (!att || att.id == null) return ''
+    const hit = urlCache.get(att.id)
+    if (hit) return hit
+    let blob = att.blob || null
+    if (!blob) {
+      try {
+        const row = await idb.get('attachment_blobs', att.id)
+        blob = (row && row.blob) || null
+      } catch (e) { blob = null }
     }
-    /* 元数据行（listAttachments 现在只回元数据）：按 id 懒取 Blob 再生成地址。
-       urlCache 按附件 id 缓存，重复渲染不会生成新地址，也不会泄漏。 */
-    let url = urlCache.get(att.id)
-    if (url) return url
-    const row = await idb.get('attachments', att.id)
-    if (row && row.blob) { url = URL.createObjectURL(row.blob); urlCache.set(att.id, url) }
-    return url || ''
+    if (!blob) return ''
+    let url = ''
+    try { url = URL.createObjectURL(blob) } catch (e) { return '' }
+    if (urlCache.size >= URL_MAX) {
+      const first = urlCache.keys().next().value
+      try { URL.revokeObjectURL(urlCache.get(first)) } catch (e) { /* 忽略 */ }
+      urlCache.delete(first)
+    }
+    urlCache.set(att.id, url)
+    return url
   }
 
   /* ---------- 统计（本地聚合，返回与云端 RPC 同形） ---------- */
@@ -579,24 +488,21 @@ window.GuestStore = (function () {
     return allAccounts().map(a => ({ account: a, balance: F.toCents(a.initial_balance) + (delta[a.id] || 0) }))
   }
 
+  /* 空间统计只读元数据里的 size_bytes，不再把 Blob 拉出来量一遍（评审 3.5-1） */
   async function storageUsage() {
-    /* count() 只数条数不取值；大小从元数据缓存累加。
-       旧实现 getAll 会把全部照片 Blob 读进内存，只为累加 size_bytes。 */
-    const n = await idb.count('attachments')
-    const meta = await attMeta()
+    const all = await idb.all('attachments')
     let total = 0
-    meta.forEach(r => { total += Number(r.size_bytes) || 0 })
-    return { count: n, bytes: total }
+    all.forEach(r => { total += Number(r.size_bytes) || 0 })
+    return { count: all.length, bytes: total }
   }
 
   /* ---------- 周期记账 ---------- */
-  async function listRecurring(options) {
+  async function listRecurring() {
     const all = await idb.all('recurring')
-    if (state.bookId == null || (options && options.ignoreBook)) return all
+    if (state.bookId == null) return all
     return all.filter(r => r.book_id === state.bookId)
   }
   async function addRecurring(rule) {
-    checkTransferCurrency(rule)
     rule.created_at = F.iso(new Date())
     if (rule.book_id == null) rule.book_id = currentBookId()
     rule.id = await idb.add('recurring', rule)
@@ -604,7 +510,7 @@ window.GuestStore = (function () {
   }
   async function updateRecurring(id, patch) {
     const r = await idb.get('recurring', id)
-    if (r) { checkTransferCurrency(Object.assign({}, r, patch)); Object.assign(r, patch); await idb.put('recurring', r) }
+    if (r) { Object.assign(r, patch); await idb.put('recurring', r) }
     return r
   }
   async function deleteRecurring(id) { await idb.del('recurring', id) }
@@ -630,17 +536,10 @@ window.GuestStore = (function () {
     return out
   }
 
-  /* 周期补记的防重标记：`_op:rec:<规则id>:<日期>`。同一天补的账永远带同一个标记，
-     补记中断后再跑（或游客数据迁移到一半重试）都能据此跳过已落库的日期，
-     不会出现同一笔补两次。 */
-  function recOpTag(ruleId, day) { return '_op:rec:' + ruleId + ':' + day }
-
   async function applyRecurring(nowDate) {
     const rules = await listRecurring()
     let generated = 0
     const today = F.dstr(nowDate || new Date())
-    /* 一次取全量做标记查重，避免循环里反复全表扫 */
-    const allTagged = (await allTxns()).map(t => (Array.isArray(t.tags) ? t.tags : []))
     for (const r of rules) {
       if (!r.active) continue
       const startDay = String(r.start_date).slice(0, 10)
@@ -648,26 +547,19 @@ window.GuestStore = (function () {
       let guard = 0
       while (cursor && cursor <= today && guard < 24) {
         if (cursor >= startDay) {
-          const opTag = recOpTag(r.id, cursor)
-          const exists = allTagged.some(tags => tags.indexOf(opTag) >= 0)
-          r.last_run_date = cursor
-          if (exists) { cursor = F.nextDue(cursor, startDay, r.freq); guard++; continue }
           const d = parseDay(cursor)
           d.setHours(12, 0, 0, 0)
           /* auto 标记写在 tags 里（不改表结构），明细里显示「自动」并可批量撤销 */
           const tags = (Array.isArray(r.tags) ? r.tags.slice() : [])
           if (tags.indexOf('auto') < 0) tags.push('auto')
-          tags.push(opTag)
           await addTransaction({
             txn_type: r.txn_type, amount: Number(r.amount), occurred_at: F.iso(d),
             account_id: r.account_id, to_account_id: r.to_account_id || null,
             category_id: r.category_id || null, note: r.note || '', tags: tags, reimbursable: !!r.reimbursable,
             book_id: r.book_id || currentBookId(),
           })
-          allTagged.push(tags)
           generated++
-          /* 每补一笔就推进水位并落盘：中断后已补的日期不会被重复补 */
-          await idb.put('recurring', r)
+          r.last_run_date = cursor
         }
         cursor = F.nextDue(cursor, startDay, r.freq)
         guard++
@@ -684,18 +576,7 @@ window.GuestStore = (function () {
 
   /* ---------- 导出 / 迁移 ---------- */
   async function exportAll() {
-    let res
-    try {
-      res = await listTransactions({ limit: ROW_CAP })
-    } catch (e) {
-      if (e && e.code === 'TOO_MANY_ROWS') {
-        const err = new Error('账目已超过 ' + ROW_CAP + ' 条，无法一次性导出 CSV；请按年份分批导出（统计 → 年度 → 导出）。')
-        err.code = 'TOO_MANY_ROWS'
-        throw err
-      }
-      throw e
-    }
-    const rows = res.rows
+    const { rows } = await listTransactions({ limit: 100000 })
     const atts = await listAttachments(rows.map(r => r.id))
     return rows.map(r => {
       const c = r.category_id ? category(r.category_id) : null
@@ -706,8 +587,8 @@ window.GuestStore = (function () {
         toAccount: r.to_account_id ? accountName(r.to_account_id) : '',
         category: c ? (c.parent_id ? categoryName(c.parent_id) + '/' + c.name : c.name) : '',
         note: r.note || '',
-        /* 内部幂等标记不导出：`_ord:<交易单号>` / `_op:…` 是内部字段，出现在 CSV 标签列会污染用户数据 */
-        tags: (r.tags || []).filter(t => String(t).slice(0, 5) !== '_ord:' && String(t).slice(0, 4) !== '_op:').join(' '),
+        /* 导入幂等标记不导出：`_ord:<交易单号>` 是内部字段，出现在 CSV 标签列会污染用户数据 */
+        tags: (r.tags || []).filter(t => String(t).slice(0, 5) !== '_ord:').join(' '),
         reimbursable: r.reimbursable ? 1 : 0,
         images: (atts[r.id] || []).length,
       }
@@ -744,7 +625,6 @@ window.GuestStore = (function () {
 
   async function dump() {
     return {
-      sourceId: await sourceId(),
       accounts: await idb.all('accounts'),
       categories: await idb.all('categories'),
       transactions: await idb.all('transactions'),
@@ -754,28 +634,22 @@ window.GuestStore = (function () {
       books: await idb.all('books'),
       goals: await idb.all('goals'),
       templates: await idb.all('templates'),
+      /* 每日净值快照是推导数据，但带上它，恢复备份后资产趋势图
+         立刻就是真实历史，不用等第二天重新攒。 */
+      networth_snapshots: await idb.all('networth_snapshots'),
     }
   }
 
   async function hasData() {
-    /* 只看账目和分类会漏判「只建了账本/目标/预算还没记账」的新用户，
-       迁移前判空时会把这些人误当成空账本 */
-    const [t, c, bk, g, b] = await Promise.all([
-      idb.all('transactions'), idb.all('categories'), idb.all('books'), idb.all('goals'), idb.all('budgets'),
-    ])
-    return !!(t && t.length) || !!(c && c.length) || !!(bk && bk.length > 1) ||
-      !!(g && g.length) || !!(b && b.length)
+    const t = await idb.all('transactions')
+    const c = await idb.all('categories')
+    return (t && t.length > 0) || (c && c.length > 0)
   }
 
   async function wipe() {
-    invalidateTxnCache()
-    invalidateAttCache()
-    urlCache.forEach(url => { try { URL.revokeObjectURL(url) } catch (e) { /* 忽略 */ } })
+    urlCache.forEach(u => { try { URL.revokeObjectURL(u) } catch (e) { /* 忽略 */ } })
     urlCache.clear()
-    await idb.destroy()
-    state.sourceId = ''
-    state.ready = false
-    return true
+    return idb.destroy()
   }
 
   /* JSON 备份：图片 Blob 转 dataUrl 内联，单文件可携带全部数据 */
@@ -789,129 +663,87 @@ window.GuestStore = (function () {
   }
   async function backup() {
     const dumpData = await dump()
+    /* blob 单独一张表，这里按 id 取回来内联成 dataUrl。
+       JSON 备份格式不变（附件行 + dataUrl），老备份照样能恢复。 */
+    const blobs = await idb.all('attachment_blobs')
+    const byId = {}
+    blobs.forEach(b => { if (b && b.id != null) byId[b.id] = b.blob })
     for (const a of dumpData.attachments) {
-      if (a.blob) {
-        try { a.dataUrl = await blobToDataUrl(a.blob) } catch (e) { throw new Error('附件读取失败，未生成备份，请检查附件后重试') }
+      const blob = a.blob || byId[a.id]
+      if (blob) {
+        a.dataUrl = await blobToDataUrl(blob)
         delete a.blob
       }
-      if (typeof a.dataUrl !== 'string' || !/^data:[^,]*,/i.test(a.dataUrl)) throw new Error('附件无法读取，未生成备份，请检查附件后重试')
     }
     return { app: 'ledger10', version: 2, exportedAt: F.iso(new Date()), data: dumpData }
   }
 
-  /* 旧备份没有账本/目标/模板等后加的表，可以省略；账户、分类和账目是
-     最小完整格式。先验证所有表，避免把别的 JSON 当备份清空本机数据。
-     不强制外键存在：旧版允许删除账户/分类，历史流水仍应能恢复。 */
-  function validateBackup(payload) {
-    const object = v => v != null && typeof v === 'object' && !Array.isArray(v)
-    if (!object(payload) || (payload.app != null && payload.app !== 'ledger10') ||
-      (payload.version != null && (!Number.isInteger(payload.version) || payload.version < 1 || payload.version > 2))) {
-      throw new Error('备份文件格式或版本不受支持')
+  /* 只读校验：把「备份能不能恢复」的判断单独抽出来，恢复与「数据体检」共用。
+     只做结构与数值检查，不读 blob、不写库 —— 体检页可以放心地拿它做恢复演练。 */
+  function validate(payload) {
+    const input = payload && payload.data ? payload.data : payload
+    if (!input || !Array.isArray(input.transactions) || (payload.app && payload.app !== 'ledger10')) {
+      throw new Error('备份文件格式不正确，原数据未更改')
     }
-    const data = payload.data == null ? payload : payload.data
-    if (!object(data)) throw new Error('备份文件格式不正确')
-    const names = ['accounts', 'categories', 'transactions', 'attachments', 'budgets', 'recurring', 'books', 'goals', 'templates']
-    const validId = id => (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
-      (typeof id === 'string' && id.trim().length > 0)
-    const number = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v))
-    const date = v => typeof v === 'string' && v.trim() !== '' && Number.isFinite(Date.parse(v))
-    const out = {}
-    for (const name of names) {
-      const rows = data[name]
-      if ((!Array.isArray(rows) && rows != null) || (['accounts', 'categories', 'transactions'].indexOf(name) >= 0 && !Array.isArray(rows))) {
-        throw new Error('备份缺少有效的 ' + name + ' 数据表')
-      }
+    const data = {}
+    for (const name of idb.STORES) {
+      const rows = input[name] == null ? [] : input[name]
+      if (!Array.isArray(rows)) throw new Error(name + ' 格式不正确，原数据未更改')
       const ids = new Set()
-      out[name] = (rows || []).map((row, i) => {
-        const fail = () => { throw new Error('备份 ' + name + ' 第 ' + (i + 1) + ' 行格式不正确，原数据未改动') }
-        if (!object(row) || !validId(row.id) || ids.has(String(row.id))) fail()
-        ids.add(String(row.id))
-        for (const key of ['account_id', 'to_account_id', 'category_id', 'book_id', 'parent_id', 'transaction_id']) {
-          if (row[key] != null && !validId(row[key])) fail()
+      data[name] = rows.map(row => {
+        if (!row || typeof row !== 'object' || Array.isArray(row) ||
+            !((typeof row.id === 'number' && Number.isFinite(row.id)) || (typeof row.id === 'string' && row.id.length)) || ids.has(row.id)) {
+          throw new Error(name + ' 存在无效或重复记录，原数据未更改')
         }
-        if (row.tags != null && (!Array.isArray(row.tags) || row.tags.some(t => typeof t !== 'string'))) fail()
-        if (row.note != null && typeof row.note !== 'string') fail()
-        if (['accounts', 'categories', 'books', 'goals', 'templates'].indexOf(name) >= 0 && (typeof row.name !== 'string' || !row.name.trim())) fail()
-        for (const key of ['amount', 'initial_balance', 'saved_amount', 'target_amount', 'size_bytes']) {
-          if (row[key] != null && !number(row[key])) fail()
-        }
-        if (['transactions', 'recurring', 'templates'].indexOf(name) >= 0 && !['income', 'expense', 'transfer'].includes(row.txn_type)) fail()
-        if (['transactions', 'recurring', 'budgets'].indexOf(name) >= 0 && (!number(row.amount) || Number(row.amount) < 0)) fail()
-        if (name === 'transactions' && !date(row.occurred_at)) fail()
-        if (name === 'categories' && !['income', 'expense'].includes(row.kind)) fail()
-        if (name === 'recurring' && (!date(row.start_date) || !['daily', 'weekly', 'monthly', 'yearly'].includes(row.freq) || (row.last_run_date != null && row.last_run_date !== '' && !date(row.last_run_date)))) fail()
-        if (name === 'budgets' && (typeof row.month_key !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(row.month_key))) fail()
-        if (name === 'goals' && (!number(row.target_amount) || Number(row.target_amount) < 0)) fail()
-        if (name === 'attachments' && !(typeof row.dataUrl === 'string' && /^data:[^,]*,/i.test(row.dataUrl)) && !(row.blob && typeof row.blob.arrayBuffer === 'function')) fail()
-        return { ...row }
+        ids.add(row.id)
+        return Object.assign({}, row)
       })
     }
-    if (data.sourceId != null && (typeof data.sourceId !== 'string' || !data.sourceId.trim() || data.sourceId.length > 160)) throw new Error('备份来源标识不正确')
-    out.sourceId = data.sourceId || ''
-    return out
+    const accounts = new Set(data.accounts.map(a => a.id))
+    for (const t of data.transactions) {
+      if (!['expense', 'income', 'transfer'].includes(t.txn_type) || !(Number(t.amount) > 0) ||
+          !Number.isSafeInteger(F.toCents(t.amount)) || !Number.isFinite(new Date(t.occurred_at).getTime()) ||
+          !accounts.has(t.account_id) || (t.txn_type === 'transfer' && (!accounts.has(t.to_account_id) || t.to_account_id === t.account_id))) {
+        throw new Error('账目金额、时间或账户无效，原数据未更改')
+      }
+    }
+    for (const a of data.attachments) {
+      if (a.dataUrl && (typeof a.dataUrl !== 'string' || !a.dataUrl.startsWith('data:'))) throw new Error('凭证格式无效，原数据未更改')
+    }
+    return { data: data, transactions: data.transactions.length, attachments: data.attachments.length }
   }
 
-  /* JSON 恢复（P0 修复）：不再「先毁库再写回」。
-     所有 store 的清空+写回放进同一个 IndexedDB 事务（idb.replaceAll），
-     任一步失败整体回滚 —— 恢复前的本机数据原样保留，绝不出现半恢复状态。 */
-  async function restore(payload, options) {
-    const data = validateBackup(payload)
-    if (!data.sourceId) data.sourceId = await legacySourceId(payload.data == null ? payload : payload.data)
-    /* dataUrl → Blob 必须在事务外完成（事务内不能 await） */
-    const atts = []
-    for (const a of (data.attachments || [])) {
+  /* Prepare and validate before opening the single atomic replacement transaction. */
+  async function restore(payload) {
+    const v = validate(payload)
+    const data = v.data
+    for (const a of data.attachments) {
       if (a.dataUrl) {
-        try { a.blob = await (await fetch(a.dataUrl)).blob() }
-        catch (e) { throw new Error('备份附件无法读取，原数据未改动') }
+        const response = await fetch(a.dataUrl)
+        if (!response.ok) throw new Error('凭证读取失败，原数据未更改')
+        a.blob = await response.blob()
         delete a.dataUrl
       }
-      atts.push(a)
     }
-    if (options && options.isActive && !options.isActive()) throw new Error('恢复期间账本已切换，原数据未改动')
-    await idb.replaceAll({
-      books: data.books,
-      accounts: data.accounts,
-      categories: data.categories,
-      budgets: data.budgets,
-      recurring: data.recurring,
-      goals: data.goals,
-      templates: data.templates,
-      transactions: data.transactions,
-      attachments: atts,
-      metadata: [{ id: 'source', value: data.sourceId }],
+    /* 分表落库：attachments 只留元数据，blob 按同一个 id 进 attachment_blobs。
+       老备份的附件行可能还内联着 blob，这里统一拆开。 */
+    data.attachment_blobs = []
+    data.attachments.forEach(a => {
+      if (a.blob) {
+        data.attachment_blobs.push({ id: a.id, blob: a.blob })
+        delete a.blob
+      }
     })
-    invalidateTxnCache()
-    invalidateAttCache()
-    urlCache.forEach(url => { try { URL.revokeObjectURL(url) } catch (e) { /* 忽略 */ } })
-    urlCache.clear()
+    await idb.replaceAll(data)
+    state.bookId = null
     await init()
-    return { txns: (data.transactions || []).length }
-  }
-
-  /* 快照回滚（v1.22.0，见 js/snapshot.js）：只替换账本核心表，凭证图片原样保留。
-     清理顺序与 JSON 恢复完全一致——事务缓存、附件缓存、对象 URL、重载状态，一个都不能少，
-     否则回滚后列表会继续吐旧数据。 */
-  async function restoreCore(map, options) {
-    if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('快照数据格式不正确')
-    const table = {}
-    for (const t of ['books', 'accounts', 'categories', 'budgets', 'recurring', 'goals', 'templates', 'transactions']) {
-      if (!Array.isArray(map[t])) throw new Error('快照缺少数据表：' + t)
-      table[t] = map[t]
-    }
-    if (options && options.isActive && !options.isActive()) throw new Error('回滚期间账本已切换，原数据未改动')
-    await idb.replaceAll(table)
-    invalidateTxnCache()
-    invalidateAttCache()
-    urlCache.forEach(url => { try { URL.revokeObjectURL(url) } catch (e) { /* 忽略 */ } })
-    urlCache.clear()
-    await init()
-    return { txns: table.transactions.length }
+    return { txns: data.transactions.length }
   }
 
   return {
-    state, init, seedPresets, sourceId,
+    state, init, seedPresets,
     accounts, allAccounts, accountName, categoryName, category, rootCategories, childCategories, listAllAttachments, uploadFile,
-    addAccount, updateAccount, deleteAccount, addCategory, updateCategory, deleteCategory,
+    addAccount, updateAccount, deleteAccount, addCategory, deleteCategory,
     listTransactions, getTransaction, addTransaction, updateTransaction, deleteTransaction,
     restoreTransaction, purgeTransaction, listTemplates, addTemplate, updateTemplate, deleteTemplate,
     listAttachments, addAttachments, removeAttachment, uploadImage, imageUrl,
@@ -921,8 +753,6 @@ window.GuestStore = (function () {
     books, activeBookId, currentBookId, defaultBookId, setActiveBook, bookName,
     addBook, renameBook, deleteBook, ensureDefaultBook,
     listGoals, addGoal, updateGoal, deleteGoal, goalDeposit,
-    dump, hasData, wipe, backup, restore, restoreCore,
+    dump, hasData, wipe, backup, restore, validate,
   }
 })()
-
-

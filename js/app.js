@@ -7,7 +7,7 @@ window.App = (function () {
   const $$ = UI.$$
 
   const now = new Date()
-  const VERSION = '1.24.1'
+  const VERSION = '1.27.2'
   const state = {
     /* 运行容器：true 表示页面被微信小程序的 <web-view> 承载。
        小程序的 web-view 里没有地址栏、PWA 安装无意义、OAuth 跳转会被拦截，
@@ -123,7 +123,8 @@ window.App = (function () {
   /* 终审：smart.js 已移出首屏（6.9KB gz），这里不 await 它，避免拖慢首屏 */
   function seedExtras() {
     Lazy.need('smart').then(m => {
-      if (m) m.seedDefaultRules()
+      const n = m ? m.seedDefaultRules() : 0
+      if (n > 0) UI.toast('已准备 ' + n + ' 条自动归类规则，可随时修改')
     }).catch(() => { /* 忽略 */ })
     later(applyAutoBudgetLater, 4000)
   }
@@ -141,9 +142,8 @@ window.App = (function () {
         return '· ' + nm + ' ¥' + F.yuan(p.amount) + ' × ' + p.dates.length + ' 笔（' + p.dates[0] + ' 起）'
       })
       if (pend.length > 3) lines.push('· 另有 ' + (pend.length - 3) + ' 条规则')
-      const ok = await confirmSheet({ title: '补记周期账目', okText: '补记', cancelText: '暂不补记',
-        body: '有 ' + total + ' 笔到期的周期账目待补记：\n\n' + lines.join('\n') +
-          '\n\n补记出来的账目带「自动」标记，可在明细里一键撤销。' })
+      const ok = await UI.confirm('有 ' + total + ' 笔到期的周期账目待补记：\n\n' + lines.join('\n') +
+        '\n\n补记出来的账目带「自动」标记，可在明细里一键撤销。')
       if (!ok) return
       const gen = await S.applyRecurring(new Date())
       if (gen > 0) { UI.toast('已补记 ' + gen + ' 笔周期账目'); await refresh() }
@@ -161,148 +161,45 @@ window.App = (function () {
       try {
         if (UI.applyGoalAuto) UI.applyGoalAuto().then(n => { if (n) refresh() }).catch(() => {})
       } catch (e) { /* 忽略 */ }
+      /* 每日净值快照：开机空闲时往本机记一行，资产趋势图就有真实历史。
+         networth.js 是懒加载模块，不占首屏体积。 */
+      try {
+        Lazy.need('networth').then(m => { if (m && m.tick) m.tick() }).catch(() => { /* 忽略 */ })
+      } catch (e) { /* 忽略 */ }
     }, 3000)
   }
 
   /* ---------- 应用锁（本机便捷锁，防的是身边人随手翻手机） ---------- */
   const LOCK_KEY = 'ledger10_lock'
-  const LOCK_ATTEMPT_KEY = 'ledger10_lock_attempts'
-  /* 新配置一律用 PBKDF2 慢哈希 + 随机盐存储；旧的常数盐单轮哈希仅用于
-     验证老配置（升级后首次成功解锁时自动迁移成 PBKDF2）。4 位 PIN 的穷举
-     空间本来就只有 10⁴，再叠加连续失败退避，离线暴力试码不再可行。 */
-  const PBKDF2_ITER = 150000
 
   function lockConfig() {
     try {
       const v = JSON.parse(localStorage.getItem(LOCK_KEY) || 'null')
-      if (v && v.on === true && v.hash) return { on: true, hash: String(v.hash) }
-    } catch (e) { /* 忽略 */ }
-    return { on: false, hash: '' }
-  }
-
-  function b64(bytes) {
-    let s = ''
-    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
-    return btoa(s)
-  }
-  function unb64(str) {
-    const s = atob(str)
-    const out = new Uint8Array(s.length)
-    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i)
-    return out
-  }
-
-  async function pbkdf2Hash(pin, saltBytes, iterations) {
-    const enc = new TextEncoder()
-    const key = await window.crypto.subtle.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveBits'])
-    const bits = await window.crypto.subtle.deriveBits(
-      { name: 'PBKDF2', hash: 'SHA-256', salt: saltBytes, iterations: iterations },
-      key, 256)
-    return new Uint8Array(bits)
-  }
-  /* 存储格式：pbkdf2-<轮次>-<盐b64>-<哈希b64> */
-  async function makePbkdf2PinHash(pin) {
-    try {
-      if (!window.crypto || !window.crypto.subtle || !window.TextEncoder) return null
-      const salt = window.crypto.getRandomValues(new Uint8Array(16))
-      const bits = await pbkdf2Hash(pin, salt, PBKDF2_ITER)
-      return 'pbkdf2-' + PBKDF2_ITER + '-' + b64(salt) + '-' + b64(bits)
-    } catch (e) { return null }
-  }
-  async function recomputePbkdf2(pin, stored) {
-    try {
-      const parts = String(stored).split('-')
-      if (parts.length !== 4 || parts[0] !== 'pbkdf2') return null
-      const iter = Number(parts[1])
-      if (!(iter > 0) || iter > 2000000) return null
-      const bits = await pbkdf2Hash(pin, unb64(parts[2]), iter)
-      return 'pbkdf2-' + parts[1] + '-' + parts[2] + '-' + b64(bits)
-    } catch (e) { return null }
-  }
-
-  /* FNV-1a：非安全上下文（crypto.subtle 不可用）时的降级散列 */
-  function fnv(s) {
-    let h = 0x811c9dc5
-    for (let i = 0; i < s.length; i++) {
-      h ^= s.charCodeAt(i)
-      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0
-    }
-    return 'fnv' + h.toString(16)
-  }
-  /* 同时给出两种算法的结果：换环境（http/https）打开时也能对上 */
-  async function candidateHashes(pin) {
-    const salt = 'ledger10|' + pin
-    const out = [fnv(salt)]
-    try {
-      if (window.crypto && window.crypto.subtle && window.TextEncoder) {
-        const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt))
-        out.push('sha256-' + Array.prototype.map.call(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join(''))
+      if (v && v.on === true && v.hash) {
+        return { on: true, hash: String(v.hash), algo: v.algo || '', salt: v.salt || '', fail: Number(v.fail) || 0, until: Number(v.until) || 0, bio: v.bio || '', bioAt: v.bioAt || '' }
       }
-    } catch (e) { /* 降级到 fnv */ }
-    return out
+    } catch (e) { /* 忽略 */ }
+    return { on: false, hash: '', algo: '', salt: '', fail: 0, until: 0 }
   }
-  async function hashPin(pin) {
-    const pb = await makePbkdf2PinHash(pin)
-    if (pb) return pb
-    const list = await candidateHashes(pin)
-    return list[list.length - 1]
-  }
+  function saveLock(v) { try { localStorage.setItem(LOCK_KEY, JSON.stringify(v)) } catch (e) { /* 忽略 */ } }
+
+  /* 慢哈希与退避逻辑在懒加载的 js/lock.js（只在锁开启时用得上） */
+  function lockNeed() { return window.Lazy.need('lock') }
   async function enableLock(pin) {
-    const hash = await hashPin(pin)
-    try { localStorage.setItem(LOCK_KEY, JSON.stringify({ on: true, hash: hash })) } catch (e) { /* 忽略 */ }
-    return hash
+    const m = await lockNeed()
+    if (!m) throw new Error('应用锁模块未加载，请检查网络后重试')
+    return m.enable(pin)
   }
-  function disableLock() {
-    try { localStorage.removeItem(LOCK_KEY) } catch (e) { /* 忽略 */ }
-    try { localStorage.removeItem(LOCK_ATTEMPT_KEY) } catch (e) { /* 忽略 */ }
-  }
-  /* 连续失败退避：5 次后开始锁 1 分钟，之后每次翻倍，封顶 15 分钟 */
-  function attemptState() {
-    try {
-      const v = JSON.parse(localStorage.getItem(LOCK_ATTEMPT_KEY) || 'null')
-      if (v && typeof v.n === 'number' && typeof v.until === 'number') return v
-    } catch (e) { /* 忽略 */ }
-    return { n: 0, until: 0 }
-  }
-  function saveAttemptState(v) {
-    try { localStorage.setItem(LOCK_ATTEMPT_KEY, JSON.stringify(v)) } catch (e) { /* 忽略 */ }
-  }
-  function lockoutRemainMs() {
-    const v = attemptState()
-    return v.until > Date.now() ? (v.until - Date.now()) : 0
-  }
-  function registerFail() {
-    const v = attemptState()
-    v.n = (v.n || 0) + 1
-    if (v.n >= 5) {
-      const sec = Math.min(900, 60 * Math.pow(2, v.n - 5))
-      v.until = Date.now() + sec * 1000
-    }
-    saveAttemptState(v)
-  }
-  function registerSuccess() {
-    try { localStorage.removeItem(LOCK_ATTEMPT_KEY) } catch (e) { /* 忽略 */ }
-  }
+  function disableLock() { try { localStorage.removeItem(LOCK_KEY) } catch (e) { /* 忽略 */ } }
+  function lockWaitMs() { const left = lockConfig().until - Date.now(); return left > 0 ? left : 0 }
   async function verifyPin(pin) {
-    const cfg = lockConfig()
-    if (!cfg.on) return true
-    const h = String(cfg.hash)
-    if (h.slice(0, 7) === 'pbkdf2-') {
-      const recomputed = await recomputePbkdf2(pin, h)
-      return !!recomputed && recomputed === h
-    }
-    const cands = await candidateHashes(pin)
-    const ok = cands.indexOf(h) >= 0
-    /* 老配置首次验证通过后顺手迁移到 PBKDF2（有 crypto.subtle 才做） */
-    if (ok) {
-      const upgraded = await makePbkdf2PinHash(pin)
-      if (upgraded) {
-        try { localStorage.setItem(LOCK_KEY, JSON.stringify({ on: true, hash: upgraded })) } catch (e) { /* 忽略 */ }
-      }
-    }
-    return ok
+    const c = lockConfig()
+    if (!c.on) return true
+    if (lockWaitMs() > 0) return false
+    const m = await lockNeed()
+    if (!m) return false
+    return m.verify(pin)
   }
-
   /* 锁屏：返回一个 Promise，解锁后 resolve(true) */
   function requireUnlock() {
     return new Promise(resolve => {
@@ -333,40 +230,39 @@ window.App = (function () {
       let busy = false
       async function onSubmit() {
         if (busy) return
-        /* 连续失败退避：把「4 位 PIN 离线穷举」的性价比打掉 */
-        const remain = lockoutRemainMs()
-        if (remain > 0) {
-          err.textContent = '失败次数过多，请 ' + Math.ceil(remain / 60000) + ' 分钟后再试'
+        const wait = lockWaitMs()
+        if (wait > 0) {
+          err.textContent = '错误次数过多，请等 ' + Math.ceil(wait / 1000) + ' 秒后再试'
           return
         }
         const pin = (inp.value || '').trim()
         if (!/^\d{4}$/.test(pin)) { err.textContent = '请输入 4 位数字'; return }
         busy = true
+        btn.disabled = true
         const good = await verifyPin(pin)
         busy = false
+        btn.disabled = false
         if (!good) {
-          registerFail()
-          const next = lockoutRemainMs()
-          err.textContent = next > 0
-            ? 'PIN 不正确，请 ' + Math.ceil(next / 60000) + ' 分钟后再试'
-            : 'PIN 不正确'
+          const w = lockWaitMs()
+          err.textContent = w > 0
+            ? '错误次数过多，请等 ' + Math.ceil(w / 1000) + ' 秒后再试'
+            : (window.Lock ? 'PIN 不正确' : '应用锁模块未加载，请检查网络后重试（或点「忘记 PIN」）')
           inp.value = ''
           try { inp.focus() } catch (e) { /* 忽略 */ }
           return
         }
-        registerSuccess()
         finish(true)
       }
       function onKey(e) { if (e.key === 'Enter') onSubmit() }
       async function onForget() {
-        if (!(await confirmSheet({ title: '清除应用锁', danger: true, okText: '清除',
-          body: '清除应用锁？\n\n这是本机的便捷锁，清除后任何人都能打开本 App；账目数据不会被删除。' }))) return
+        if (!await UI.confirm('清除应用锁？\n\n这是本机的便捷锁，清除后任何人都能打开本 App；账目数据不会被删除。')) return
         disableLock()
         finish(true)
       }
       btn.addEventListener('click', onSubmit)
       inp.addEventListener('keydown', onKey)
       forget.addEventListener('click', onForget)
+      if (cfg.bio) lockNeed().then(m => { if (m && m.attachBio) m.attachBio(view, finish) }).catch(() => {})
     })
   }
 
@@ -379,14 +275,8 @@ window.App = (function () {
   }
 
   /* ---------- 渲染 ---------- */
-  let overviewPending = 0
   async function renderOverview() {
-    overviewPending++
     try { await UI.renderOverview(state) } catch (e) { /* 概览失败不影响列表 */ }
-    finally {
-      overviewPending--
-      syncShellLayout()
-    }
   }
 
   async function renderGuestBanner() {
@@ -398,35 +288,17 @@ window.App = (function () {
     if (await UI.ledgerEmpty()) { el.innerHTML = ''; return }
     let backed = ''
     try { backed = localStorage.getItem('ledger10_bk1') || '' } catch (e) { /* 忽略 */ }
-    /* C6：原来只有「从没备份过」才提示，备份过一次就永久静默 ——
-       而最容易丢数据的恰恰是「半年前备过一次，之后再没管」的状态。
-       超过 30 天改为提醒一次，可以「7 天内不再提醒」。 */
-    const days = backed ? Math.floor((Date.now() - new Date(backed).getTime()) / 86400000) : null
-    const stale = days != null && days >= 30
-    let mute = 0
-    try { mute = Number(localStorage.getItem('ledger10_bk_nudge') || 0) || 0 } catch (e) { /* 忽略 */ }
-    /* 明细页首屏寸土寸金：只有「还没备份过」或「已过期 30 天」时才留一行提示。
-       统计 / 资产 / 我的 页不重复这条提示。 */
-    if (state.tab !== 'home') { el.innerHTML = ''; return }
-    if (backed && !stale) { el.innerHTML = ''; return }
-    if (stale && mute > Date.now()) { el.innerHTML = ''; return }
-    el.innerHTML = '<div class="slim-note"><span>' +
-      (backed ? '本机账本 · 已 ' + days + ' 天没备份' : '本机账本 · 尚未备份') + '</span>' +
-      '<button id="bannerBackup">备份</button>' +
-      (backed ? '<button id="bannerLater">稍后</button>' : '<button id="bannerBind">登录同步</button>') +
-      '</div>'
-    const bind = $('#bannerBind')
-    if (bind) bind.addEventListener('click', () => backToAuth())
-    const later = $('#bannerLater')
-    if (later) later.addEventListener('click', () => {
-      try { localStorage.setItem('ledger10_bk_nudge', String(Date.now() + 7 * 86400000)) } catch (e) { /* 忽略 */ }
-      el.innerHTML = ''
-    })
+    /* 明细页首屏寸土寸金：只有「还没备份过」时才留一行 28px 提示，
+       备份过一次就永久收起（备份入口固定在「我的 · 数据与安全」里）。
+       统计 / 资产 / 我的 页不再重复这条提示。 */
+    if (backed || state.tab !== 'home') { el.innerHTML = ''; return }
+    el.innerHTML = '<div class="slim-note"><span>本机账本 · 尚未备份</span>' +
+      '<button id="bannerBackup">备份</button><button id="bannerBind">登录同步</button></div>'
+    $('#bannerBind').addEventListener('click', () => backToAuth())
     $('#bannerBackup').addEventListener('click', () => UI.openBackupSheet())
   }
 
   async function renderTab() {
-    if (UI.syncBatchContext) UI.syncBatchContext(state)
     /* 每次切换 Tab / 刷新都回到第一页；「加载更多」只增大 loaded 后局部重绘 */
     state.loaded = state.pageSize
     $('#periodTitle').innerHTML = '<span class="period-title">' + UI.periodTitle(state) + '</span>'
@@ -461,21 +333,12 @@ window.App = (function () {
     const ov = document.getElementById('overview')
     const content = document.getElementById('content')
     if (!shell || !ov || !content) return
-    /* 概览会替换自己的内容，完成前先让预算卡留在流水区域。 */
-    if (overviewPending) return
     let wide = false
-    try { wide = window.matchMedia('(min-width:1180px) and (min-height:560px)').matches } catch (e) { wide = false }
+    try { wide = window.matchMedia('(min-width: 1080px)').matches } catch (e) { wide = false }
     const inContent = content.querySelector(':scope > .budget-card')
-    const inRail = Array.from(ov.querySelectorAll(':scope > .budget-card'))
-    if (inContent) {
-      inRail.forEach(card => card.remove())
-      if (wide) ov.appendChild(inContent)
-    } else if (!wide && inRail.length) {
-      const card = inRail.pop()
-      inRail.forEach(old => old.remove())
-      content.insertBefore(card, content.firstChild)
-    }
-    shell.classList.toggle('home-layout', state.tab === 'home')
+    const inRail = ov.querySelector(':scope > .budget-card')
+    if (wide && inContent) ov.appendChild(inContent)
+    else if (!wide && inRail) content.insertBefore(inRail, content.firstChild)
     shell.classList.toggle('has-aside', ov.children.length > 0)
   }
 
@@ -534,20 +397,15 @@ window.App = (function () {
     })
     /* 统计页的分类排行 / 环形图图例：点击跳到明细并按该分类筛选 */
     const jumpCat = (id) => {
-      const hadOtherFilters = !!(state.filters.accountId || state.filters.keyword || state.filters.tag ||
-        state.filters.minAmount || state.filters.maxAmount || state.filters.reimbursable)
-      Object.assign(state.filters, { accountId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false })
       state.filters.categoryId = id
       state.filters.type = 'expense'
       state.calDay = null
-      /* 标记下钻来源：明细页顶部显示「全部 › 分类名」面包屑，Esc/右滑可返回 */
-      state.drillFrom = 'stats'
       /* 从统计页跳明细一定要落到「列表」视图，否则若首页停在日历上会看不到该分类的流水 */
       state.homeView = 'list'
       if (state.statRange === 'year') state.scope = 'year'
       else if (state.statRange === 'month') state.scope = 'month'
       setTab('home')
-      UI.toast('已按「' + S.categoryName(id) + '」筛选明细' + (hadOtherFilters ? '，并清除其他筛选' : ''))
+      UI.toast('已按「' + S.categoryName(id) + '」筛选明细')
     }
     $$('#content [data-cat]').forEach(el => {
       bindOnce(el, 'click', () => jumpCat(Number(el.getAttribute('data-cat'))))
@@ -582,33 +440,20 @@ window.App = (function () {
         renderTab()
       })
     })
-    $$('#content [data-fremove]').forEach(b => {
-      bindOnce(b, 'click', event => {
-        const field = b.getAttribute('data-fremove')
-        if (!['tag', 'minAmount', 'maxAmount'].includes(field)) return
-        state.filters[field] = ''
-        renderTab().then(() => {
-          if (event.detail === 0 && state.tab === 'home' && document.activeElement === document.body) {
-            $('[data-fremove], [data-fpanel]')?.focus({ preventScroll: true })
-          }
-        })
-      })
-    })
     const fApply = $('#fApply')
     if (fApply) {
       bindOnce(fApply, 'click', () => {
-        const min = $('#fMinAmt').value
-        const max = $('#fMaxAmt').value
-        const err = $('#filterError')
-        if (min !== '' && max !== '' && Number(min) > Number(max)) {
-          if (err) err.textContent = '最小金额不能大于最大金额'
-          $('#fMaxAmt').focus()
-          return
-        }
-        state.filters.minAmount = min
-        state.filters.maxAmount = max
+        state.filters.minAmount = ($('#fMinAmt') || {}).value || ''
+        state.filters.maxAmount = ($('#fMaxAmt') || {}).value || ''
         state.filters.tag = (($('#fTag') || {}).value || '').trim()
         renderTab()
+      })
+      /* 面板内三个输入框回车即应用（桌面键盘习惯，移动端「完成」同样触发） */
+      ;['#fMinAmt', '#fMaxAmt', '#fTag'].forEach(sel => {
+        const el = $(sel)
+        if (el) bindOnce(el, 'keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); fApply.click() }
+        })
       })
     }
     const fClear = $('#fClear')
@@ -620,6 +465,14 @@ window.App = (function () {
         renderTab()
       })
     }
+    /* v1.27 存为视图：面板里的 ★ 打开视图弹层（含「把当前筛选保存为视图」） */
+    const fSaveView = $('#fSaveView')
+    if (fSaveView) {
+      bindOnce(fSaveView, 'click', () => {
+        if (!UI.filterActive(state.filters)) { UI.toast('先设置筛选条件，再保存为视图'); return }
+        UI.openViewsSheet(state)
+      })
+    }
     $$('#content [data-hv]').forEach(b => {
       bindOnce(b, 'click', () => {
         const next = b.getAttribute('data-hv')
@@ -629,11 +482,9 @@ window.App = (function () {
            眼前什么都没变，用户以为「点了没反应」 */
         Promise.resolve(renderTab()).then(() => {
           const c = document.getElementById('content')
-          if (!c || state.tab !== 'home' || state.homeView !== next) return
+          if (!c) return
           const y = Math.max(0, c.getBoundingClientRect().top + window.scrollY - 8)
-          if (typeof UI.animateFeedback === 'function') UI.animateFeedback(c, 'page')
-          const behavior = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
-          try { window.scrollTo({ top: y, behavior }) } catch (e) { window.scrollTo(0, y) }
+          try { window.scrollTo({ top: y, behavior: 'smooth' }) } catch (e) { window.scrollTo(0, y) }
         })
       })
     })
@@ -658,77 +509,41 @@ window.App = (function () {
     const kw = $('#kwInput')
     if (kw) {
       let timer = null
-      const search = immediate => {
-        clearTimeout(timer)
-        if (!kw.isConnected || state.tab !== 'home' || kw.dataset.composing) return
-        const keyword = kw.value.trim()
-        state.filters.keyword = keyword
-        const clear = $('#clearKeyword')
-        if (clear) clear.hidden = !kw.value
-        const progress = $('#searchProgress')
-        if (progress) progress.hidden = false
-        const run = () => {
-          if (!kw.isConnected || state.tab !== 'home' || state.filters.keyword !== keyword || kw.dataset.composing) return
-          renderTab()
-        }
-        if (immediate) run()
-        else timer = setTimeout(run, 380)
+      /* 中文输入法：拼音组合期间（composing）不能重绘列表，
+         否则每敲一个字母就整块重绘 + 抢回光标，输入框会被打断。 */
+      let composing = false
+      const commit = () => {
+        state.filters.keyword = kw.value.trim()
+        if (state.tab !== 'home') return
+        const focused = document.activeElement === kw
+        const pos = kw.selectionStart
+        UI.renderHome(state).then(() => {
+          bindContentEvents()
+          const next = $('#kwInput')
+          if (focused && next) { next.focus({ preventScroll: true }); try { next.setSelectionRange(pos, pos) } catch (e) {} }
+        })
       }
-      bindOnce(kw, 'compositionstart', () => {
+      bindOnce(kw, 'compositionstart', () => { composing = true; clearTimeout(timer) })
+      bindOnce(kw, 'compositionend', () => { composing = false; clearTimeout(timer); timer = setTimeout(commit, 120) })
+      bindOnce(kw, 'input', () => {
         clearTimeout(timer)
-        kw.dataset.composing = '1'
-      })
-      bindOnce(kw, 'compositionend', () => {
-        delete kw.dataset.composing
-        search(false)
-      })
-      bindOnce(kw, 'input', e => { if (!e.isComposing) search(false) })
-      bindOnce(kw, 'keydown', e => {
-        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !kw.dataset.composing) {
-          e.preventDefault()
-          search(true)
-        }
-      })
-      const clear = $('#clearKeyword')
-      if (clear) bindOnce(clear, 'click', () => {
-        kw.value = ''
-        kw.focus({ preventScroll: true })
-        search(true)
+        if (composing) return
+        timer = setTimeout(commit, 380)
       })
     }
   }
 
-  /* 统计页下钻 → 返回：清分类筛选并回到统计页（面包屑按钮 / Esc / 右滑共用） */
-  function drillBackToStats() {
-    if (state.drillFrom !== 'stats') return false
-    state.drillFrom = null
-    state.filters.categoryId = null
-    setTab('stats')
-    return true
-  }
-
-  let tabMotionVersion = 0, pendingTabTop = null
   function setTab(tab) {
     if (tab === 'add') {
       UI.openEditor(null)
       return
     }
-    if (tab !== 'home') state.drillFrom = null
-    const changed = state.tab !== tab, version = ++tabMotionVersion
-    if (changed) pendingTabTop = tab
+    const changed = state.tab !== tab
     state.tab = tab
     $$('#tabbar .tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === tab))
-    if (changed && window.UI) {
-      if (typeof UI.haptic === 'function') UI.haptic('tap')
-      if (typeof UI.tabPop === 'function') { const tabIc = $('#tabbar .tab.on .ic'); if (tabIc) UI.tabPop(tabIc) }
-    }
-    const rendered = refresh()
-    if (pendingTabTop === tab) Promise.resolve(rendered).then(() => {
-      if (version !== tabMotionVersion || state.tab !== tab) return
-      pendingTabTop = null
-      if (typeof window.scrollTo === 'function') window.scrollTo(0, 0)
-      if (typeof UI.animateFeedback === 'function') UI.animateFeedback($('#content'), 'page')
-    }).catch(() => { /* 原有错误界面保持可用 */ })
+    /* 换 Tab 时先给个「正在加载」的轻提示，渲染完立刻撤掉（详见 UI.tabSkeleton） */
+    if (changed) UI.tabSkeleton(true)
+    refresh().then(() => { if (changed) UI.tabSkeleton(false) }, () => UI.tabSkeleton(false))
   }
 
   function shiftPeriod(delta) {
@@ -741,18 +556,16 @@ window.App = (function () {
       state.month = m
     } else if (state.scope === 'year') {
       state.year += delta
-    } else {
-      return
     }
-    /* 用户主动翻月/翻年：渲染完成后给一次 140ms 的透明度反馈，与切页动效同一套语言 */
-    Promise.resolve(refresh()).then(() => {
-      const content = $('#content')
-      if (content && typeof UI.animateFeedback === 'function') UI.animateFeedback(content, 'replace')
-    }).catch(() => { /* 原有错误界面保持可用 */ })
+    refresh()
   }
 
   /* ---------- 登录 ---------- */
   function showAuth() {
+    /* 已经进了主界面就不许再回欢迎页：迟到的 SIGNED_OUT、重复 boot、
+       初始化失败兜底都走这里，但用户没有主动要求退出。
+       真正要退出请用 backToAuth()（「我的 → 返回登录页」）。 */
+    if (inMain) return
     /* 首屏兜底骨架（index.html 里的 3 秒看门狗）可以撤了 —— 已经有内容可见 */
     if (window.__sgBootClear) window.__sgBootClear()
     $('#authView').classList.remove('hidden')
@@ -767,22 +580,9 @@ window.App = (function () {
   function showMain() {
     /* 首屏兜底骨架（index.html 里的 3 秒看门狗）可以撤了 —— 已经有内容可见 */
     if (window.__sgBootClear) window.__sgBootClear()
+    inMain = true
     $('#authView').classList.add('hidden')
     $('#mainView').classList.remove('hidden')
-    scheduleDailySnapshot()
-  }
-
-  /* 每天首次进入主界面后，空闲时留一份本机快照（仅游客模式，见 js/snapshot.js）。
-     走 later() 的空闲回调，不与首屏渲染抢主线程；失败一律静默。 */
-  let snapshotScheduled = false
-  function scheduleDailySnapshot() {
-    if (snapshotScheduled) return
-    snapshotScheduled = true
-    later(() => {
-      try {
-        if (window.Lazy && Lazy.need) Lazy.need('snapshot').then(m => m && m.maybeDaily()).catch(() => {})
-      } catch (e) { /* 快照是保险，不能反过来影响记账 */ }
-    }, 6000)
   }
 
   let sendTimer = null
@@ -839,103 +639,143 @@ window.App = (function () {
     })
 
     $('#phoneSend').addEventListener('click', async () => {
+      const btn = $('#phoneSend')
+      if (btn.disabled) return
       const phone = $('#phoneInput').value.trim()
       $('#phoneErr').textContent = ''
-      const r = await window.Cloud.sendPhoneCode(phone)
-      if (r.error) { $('#phoneErr').textContent = r.error.message || '发送失败'; return }
-      countdown($('#phoneSend'), 60)
-      UI.toast('验证码已发送')
+      btn.disabled = true
+      try {
+        const r = await window.Cloud.sendPhoneCode(phone)
+        if (r.error) { $('#phoneErr').textContent = r.error.message || '发送失败'; return }
+        countdown(btn, 60)
+        UI.toast('验证码已发送')
+      } finally { btn.disabled = false }
     })
 
     $('#phoneSubmit').addEventListener('click', async () => {
       if (!consentOk()) return
       const btn = $('#phoneSubmit')
+      if (btn.disabled) return
       btn.disabled = true
       btn.textContent = '登录中…'
-      const r = await window.Cloud.verifyPhoneCode($('#phoneInput').value.trim(), $('#phoneCode').value.trim())
-      btn.disabled = false
-      btn.textContent = '登录 / 注册'
-      if (r.error) { $('#phoneErr').textContent = r.error.message || '登录失败'; return }
-      await enterApp(r.session)
+      try {
+        const r = await window.Cloud.verifyPhoneCode($('#phoneInput').value.trim(), $('#phoneCode').value.trim())
+        if (r.error) { $('#phoneErr').textContent = r.error.message || '登录失败'; return }
+        await enterApp(r.session)
+      } finally {
+        btn.disabled = false
+        btn.textContent = '登录 / 注册'
+      }
     })
 
     $('#emailSend').addEventListener('click', async () => {
+      const btn = $('#emailSend')
+      if (btn.disabled) return
       $('#emailErr').textContent = ''
-      const r = await window.Cloud.sendEmailCode($('#emailInput').value.trim())
-      if (r.error) { $('#emailErr').textContent = r.error.message || '发送失败'; return }
-      countdown($('#emailSend'), 60)
-      UI.toast('验证码已发送')
+      btn.disabled = true
+      try {
+        const r = await window.Cloud.sendEmailCode($('#emailInput').value.trim())
+        if (r.error) { $('#emailErr').textContent = r.error.message || '发送失败'; return }
+        countdown(btn, 60)
+        UI.toast('验证码已发送')
+      } finally { btn.disabled = false }
     })
 
     $('#emailSubmit').addEventListener('click', async () => {
       if (!consentOk()) return
       const btn = $('#emailSubmit')
+      if (btn.disabled) return
       btn.disabled = true
       btn.textContent = '登录中…'
-      const r = await window.Cloud.verifyEmailCode(
-        $('#emailInput').value.trim(),
-        $('#emailCode').value.trim(),
-        $('#emailPwd').value
-      )
-      btn.disabled = false
-      btn.textContent = '登录 / 注册'
-      if (r.error) { $('#emailErr').textContent = r.error.message || '登录失败'; return }
-      await enterApp(r.session)
+      try {
+        const r = await window.Cloud.verifyEmailCode(
+          $('#emailInput').value.trim(),
+          $('#emailCode').value.trim(),
+          $('#emailPwd').value
+        )
+        if (r.error) { $('#emailErr').textContent = r.error.message || '登录失败'; return }
+        await enterApp(r.session)
+      } finally {
+        btn.disabled = false
+        btn.textContent = '登录 / 注册'
+      }
     })
 
     $('#pwdSubmit').addEventListener('click', async () => {
       if (!consentOk()) return
+      const btn = $('#pwdSubmit')
+      if (btn.disabled) return
       $('#pwdErr').textContent = ''
-      const r = await window.Cloud.signInWithPassword($('#loginEmail').value.trim(), $('#loginPwd').value)
-      if (r.error) { $('#pwdErr').textContent = r.error.message || '邮箱或密码不正确'; return }
-      await enterApp(r.session)
+      btn.disabled = true
+      btn.textContent = '登录中…'
+      try {
+        const r = await window.Cloud.signInWithPassword($('#loginEmail').value.trim(), $('#loginPwd').value)
+        if (r.error) { $('#pwdErr').textContent = r.error.message || '邮箱或密码不正确'; return }
+        await enterApp(r.session)
+      } finally {
+        btn.disabled = false
+        btn.textContent = '密码登录'
+      }
     })
 
     $('#wechatBtn').addEventListener('click', async () => {
       if (!consentOk()) return
+      const btn = $('#wechatBtn')
+      if (btn.disabled) return
       if (state.inMiniProgram) {
         UI.toast('小程序内无法跳转微信授权，请用手机号或邮箱登录')
         return
       }
-      const r = await window.Cloud.wechatLogin()
-      if (r.error) UI.toast(r.error.message || '微信登录暂不可用')
+      btn.disabled = true
+      try {
+        const r = await window.Cloud.wechatLogin()
+        if (r.error) UI.toast(r.error.message || '微信登录暂不可用')
+      } finally { btn.disabled = false }
     })
 
-    $('#guestBtn').addEventListener('click', () => { if (consentOk()) enterGuest() })
+    $('#guestBtn').addEventListener('click', () => {
+      const btn = $('#guestBtn')
+      if (btn.disabled) return
+      if (!consentOk()) return
+      btn.disabled = true
+      enterGuest().finally(() => { btn.disabled = false })
+    })
   }
 
   /* ---------- 进入应用 ---------- */
-  let guestEntryPending = false
   async function enterGuest() {
-    if (guestEntryPending) return
-    guestEntryPending = true
-    const btn = $('#guestBtn')
-    const label = btn && btn.textContent
-    showAuth()
-    if (btn) { btn.disabled = true; btn.textContent = '正在准备本机账本…'; btn.setAttribute('aria-busy', 'true') }
+    showMain()
+    /* 标记先落库再干重活：万一 useGuest / seedPresets 中途失败，
+       下次刷新仍然认得「这是游客」，不会被扔回欢迎页（评审 3.4-1） */
+    try { localStorage.setItem('ledger10_mode', 'guest') } catch (e) { /* 隐私模式忽略 */ }
+    UI.toast('游客模式已开启')
     try {
       await S.useGuest()
-      try { localStorage.setItem('ledger10_mode', 'guest') } catch (e) { /* 隐私模式忽略 */ }
       if (!S.state.categories.length || !S.state.accounts.length) {
         await S.seedPresets()
+        UI.toast('已为你准备好常用分类和账户')
       }
-      showMain()
       await seedExtras()
       await refresh()
       handleQuickAction()
       queueRecurring()
     } catch (e) {
-      showAuth()
-      UI.toast('暂时无法打开本机账本，请重试')
-    } finally {
-      guestEntryPending = false
-      if (btn) { btn.disabled = false; btn.textContent = label; btn.removeAttribute('aria-busy') }
+      /* 初始化失败也要留在主界面：给一个「重试」按钮，别把人扔回欢迎页 */
+      $('#content').innerHTML = '<div class="empty"><div class="big">' + ic('alert') + '</div>初始化失败：' +
+        F.escapeHtml(e.message || '') +
+        '<div style="margin-top:12px"><button class="btn sm" id="guestRetry">重试</button></div></div>'
+      const r = $('#guestRetry')
+      if (r) r.addEventListener('click', () => { refresh(); handleQuickAction() })
+      humanToast(e, '初始化失败，请点重试')
     }
   }
 
   async function enterApp(session) {
     const uid = session && session.user && session.user.id
-    if (!uid) { showAuth(); return }
+    /* 会话不带 uid 是异常情况：要能回到欢迎页，所以先解掉路由锁再 showAuth，
+       否则 boot 阶段预路由时已经把 inMain 置真，这里会被挡住、
+       用户对着一个空的主界面无处可去。 */
+    if (!uid) { inMain = false; showAuth(); return }
     showMain()
     UI.toast('正在同步云端数据…')
     try {
@@ -943,8 +783,7 @@ window.App = (function () {
          注意：迁移**不会**清空本机数据 —— 本机是这份数据的唯一副本，
          清理改为用户在「我的 → 数据与同步」里显式操作。 */
       if (await S.guestHasData()) {
-        const ok = await confirmSheet({ title: '迁移本机账目', okText: '迁移到云端', cancelText: '先不迁移',
-          body: '检测到本机有游客账目，要迁移到云端账号吗？\n（账目和凭证图片都会上传；本机副本会保留，确认迁移完整后可再手动清理）' })
+        const ok = await UI.confirm('检测到本机有游客账目，要迁移到云端账号吗？\n（账目和凭证图片都会上传；本机副本会保留，确认迁移完整后可再手动清理）')
         if (ok) {
           const r = await S.migrateGuestToCloud(session, m => UI.toast(m))
           if (r.complete) UI.toast('迁移完成：' + r.txns + ' 笔账目、' + r.images + ' 张图片；本机副本已保留')
@@ -1019,8 +858,10 @@ window.App = (function () {
     else if (action === 'review') { if (window.Lazy) window.Lazy.need('review').then(m => m && m.openReview()) }
   }
 
-  /* 游客返回登录页（数据保留在本机，登录成功后自动提示迁移） */
+  /* 游客返回登录页（数据保留在本机，登录成功后自动提示迁移）。
+     这是唯一允许从主界面回欢迎页的入口，所以要显式解掉路由锁。 */
   function backToAuth() {
+    inMain = false
     showAuth()
   }
 
@@ -1052,49 +893,12 @@ window.App = (function () {
       /* 图表里的金额由渲染层决定是否遮罩，需要重绘一次 */
       refresh()
     })
-    /* Esc 由当前处理器消费，取消关闭时也不再触发第二次确认。 */
+    /* Esc 关闭任意弹层（记账弹窗自身也监听，重复调用无副作用） */
     document.addEventListener('keydown', e => {
-      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
+      if (e.key !== 'Escape') return
       const sheet = $('#sheet')
-      if (sheet && sheet.classList.contains('on')) {
-        e.preventDefault(); e.stopImmediatePropagation(); UI.closeSheet()
-        return
-      }
-      /* 统计页下钻到明细后，Esc 等同「返回统计」 */
-      if (state.drillFrom === 'stats' && state.tab === 'home') {
-        e.preventDefault(); e.stopImmediatePropagation(); drillBackToStats()
-      }
+      if (sheet && sheet.classList.contains('on')) UI.closeSheet()
     })
-    /* 命令面板：Ctrl/⌘+K 全局呼出（面板本体在懒加载 js/palette.js，首次呼出才拉取） */
-    document.addEventListener('keydown', e => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
-        e.preventDefault(); e.stopImmediatePropagation()
-        Lazy.need('palette').then(m => { if (m && typeof m.open === 'function') m.open() })
-      }
-    })
-    /* 触摸手势：下钻后右滑返回统计；月范围左右滑切期（明细/日历/统计通用） */
-    let swipeX = 0, swipeY = 0, swipeT = 0, swipeOnControl = false
-    document.addEventListener('touchstart', e => {
-      if (!e.touches || !e.touches.length) return
-      swipeX = e.touches[0].clientX; swipeY = e.touches[0].clientY; swipeT = Date.now()
-      const t = e.target
-      swipeOnControl = !!(t && t.closest && t.closest('button, input, select, textarea, a, .chips, .keypad'))
-    }, { passive: true })
-    document.addEventListener('touchend', e => {
-      if (!e.changedTouches || !e.changedTouches.length) return
-      const sheet = $('#sheet')
-      if (sheet && sheet.classList.contains('on')) return
-      const dx = e.changedTouches[0].clientX - swipeX
-      const dy = e.changedTouches[0].clientY - swipeY
-      if (Date.now() - swipeT > 600 || Math.abs(dx) < 90 || Math.abs(dy) >= 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return
-      if (state.drillFrom === 'stats' && state.tab === 'home' && dx > 0) { drillBackToStats(); return }
-      if (swipeOnControl) return
-      /* 月范围左右滑切期：右滑上一期、左滑下一期（与顶部 ‹ › 按钮一致） */
-      if (state.scope === 'month' && (state.tab === 'home' || state.tab === 'stats')) {
-        if (typeof UI.haptic === 'function') UI.haptic('tap')
-        shiftPeriod(dx > 0 ? -1 : 1)
-      }
-    }, { passive: true })
   }
 
   /* ---------- 添加到主屏幕（PWA 安装） ---------- */
@@ -1126,74 +930,38 @@ window.App = (function () {
       '<button class="btn sm" id="updateNow">立即更新</button></div>'
     const btn = $('#updateNow')
     if (btn) btn.addEventListener('click', async () => {
-      if (btn.disabled) return
-      const workers = navigator.serviceWorker
-      const waiting = reg && reg.waiting
-      if (!waiting || !workers) { location.reload(); return }
-      btn.disabled = true
-      btn.textContent = '正在更新…'
-      let timer = null
-      let reloaded = false
-      const cleanup = () => {
-        workers.removeEventListener('controllerchange', onChange)
-        if (timer != null) clearTimeout(timer)
-      }
-      const onChange = () => {
-        if (reloaded) return
-        reloaded = true
-        cleanup()
-        location.reload()
-      }
       try {
-        /* 新版本的预缓存必须保留；旧缓存由 worker 激活时按版本清理。
-           先监听接管再发消息，避免重载仍由旧 worker 响应。 */
-        workers.addEventListener('controllerchange', onChange)
-        timer = setTimeout(() => {
-          cleanup()
-          btn.disabled = false
-          btn.textContent = '重试更新'
-          UI.toast('更新尚未完成，请稍后重试')
-        }, 15000)
-        waiting.postMessage({ type: 'SKIP_WAITING' })
-      } catch (e) {
-        cleanup()
-        btn.disabled = false
-        btn.textContent = '重试更新'
-        UI.toast('暂时无法更新，请稍后重试')
-      }
+        if (reg && reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' })
+        if (window.caches) {
+          const keys = await caches.keys()
+          await Promise.all(keys.map(k => caches.delete(k)))
+        }
+      } catch (e) { /* 忽略 */ }
+      location.reload()
     })
   }
 
-  /* ---------- 全局兜底：脚本异常与离线状态 ---------- */
-  /* 技术性报错翻译成用户能懂的话；技术细节不外抛（可从「数据与同步」里拿诊断信息） */
-  function humanError(m) {
-    const s = String(m || '')
-    if (/Failed to fetch|NetworkError|network|fetch failed|ERR_|ECONN|offline/i.test(s)) return '网络不太顺畅，稍后自动重试即可'
-    if (/quota|QuotaExceeded/i.test(s)) return '本机存储空间不足，请清理其他页面或删除部分凭证图片'
-    if (/CONFLICT/i.test(s)) return '数据刚被其他设备改过，刷新后再试'
-    if (/RLS_NO_ROWS/i.test(s)) return '这条记录可能已不存在，请刷新后再试'
-    if (/Timeout|timed out/i.test(s)) return '操作超时，请重试'
-    return ''
+  /* ---------- 全局兜底：脚本异常与离线状态 ----------
+     以前直接把 e.message 抛给用户（"出了点小状况：Unexpected token <"），看不懂还泄露细节。
+     现在统一走懒加载的 js/errmap.js 翻成人话；技术细节留在 console 与
+     「我的 → 数据与同步 → 复制诊断信息」里。 */
+  function humanToast(e, fallback) {
+    try { console.error('[ledger10]', e) } catch (err) { /* 忽略 */ }
+    window.Lazy.need('errmap')
+      .then(m => UI.toast(m ? m.human(e) : fallback))
+      .catch(() => UI.toast(fallback))
   }
   function bindGlobalSafety() {
     window.addEventListener('error', e => {
       if (!e || !e.message) return
       if (/ResizeObserver|Script error/i.test(e.message)) return
-      /* 本机留一笔排障记录（不含账目内容），「意见反馈」可一键附带 */
-      if (window.Diag) Diag.logError('error', e.message, (e.filename || '') + (e.lineno ? ':' + e.lineno : ''))
-      const h = humanError(e.message)
-      UI.toast(h || '出了点小状况，操作没有完成')
+      humanToast(e.error || e.message, '出了点小状况，请刷新页面后重试')
     })
     window.addEventListener('unhandledrejection', e => {
       const m = (e && e.reason && (e.reason.message || e.reason)) || ''
       if (/abort|AbortError/i.test(String(m))) return
-      if (String(m)) {
-        if (window.Diag) {
-          const stack = e.reason && e.reason.stack ? String(e.reason.stack).split('\n') : []
-          Diag.logError('rejection', m, stack[1] ? stack[1].trim() : '')
-        }
-        UI.toast(humanError(m) || '操作未完成，请重试')
-      }
+      if (!String(m)) return
+      humanToast(e.reason, '这一步没有完成，请重试')
     })
     window.addEventListener('offline', () => UI.toast('网络已断开，已加载的页面仍可使用'))
     window.addEventListener('online', () => UI.toast('网络已恢复'))
@@ -1203,61 +971,31 @@ window.App = (function () {
     })
     window.addEventListener('appinstalled', () => {
       deferredInstall = null
-      UI.toast('已添加到主屏幕', { icon: ic('sparkles') })
+      UI.toast('已添加到主屏幕')
     })
   }
 
-  /* ---------- 运行容器适配（微信小程序 web-view / 微信内置浏览器） ---------- */
+  /* ---------- 运行容器适配 ----------
+     小程序 web-view 的适配（原生标题、隐藏安装入口、禁用微信登录、回传分享数据）
+     全在懒加载的 js/mp.js 里：只有真跑在小程序里才下载，普通浏览器零成本。 */
   function setupContainer() {
     const env = window.Env
-    if (!env) return
-
-    const inMp = env.isMiniProgram()
-    state.inMiniProgram = inMp
-    if (inMp) {
-      document.body.classList.add('mp')
-      /* 小程序的导航栏由原生控制，页面里的 <title> 不生效 */
-      env.setNavigationBarTitle('拾光记账')
-    }
-
-    /* web-view 里没有「添加到主屏幕」这回事，入口已在 renderMe 里用 .no-mp 隐藏，
-       这里再兜底一次，避免用户从其它路径看到它 */
-    const installRow = $('#installBtn')
-    if (inMp && installRow) installRow.classList.add('hidden')
-
-    /* 微信登录依赖 OAuth 跳转，小程序 web-view 会拦截这个跳转，
-       点了只会白屏。所以直接换成明确说明，并把用户引到可用的方式上。 */
-    const wb = $('#wechatBtn')
-    if (wb && inMp) {
-      wb.textContent = '小程序内请用手机号或邮箱登录'
-      wb.disabled = true
-      wb.style.opacity = '.6'
-      wb.style.cursor = 'default'
-    } else if (wb && env.isWechat()) {
-      /* 微信内置浏览器（公众号/聊天窗口）里 OAuth 是通的，保持不变 */
-      wb.title = '使用微信账号快速登录'
-    }
-
-    /* 异步复核一次：UA 误判时纠正（例如安卓部分机型不写 miniProgram 标识） */
-    env.detect().then(real => {
-      if (real === inMp) return
-      state.inMiniProgram = real
-      document.body.classList.toggle('mp', real)
-      if (real) {
-        if (installRow) installRow.classList.add('hidden')
-        if (wb) { wb.textContent = '小程序内请用手机号或邮箱登录'; wb.disabled = true; wb.style.opacity = '.6' }
-      }
-    }).catch(() => { /* 探测失败就按 UA 结论走 */ })
+    if (!env || !env.isMiniProgram()) return
+    state.inMiniProgram = true
+    window.Lazy.need('mp').then(m => m && m.setup()).catch(() => { /* 桥接加载失败不影响记账 */ })
   }
 
-  /* ---------- 启动 ---------- */
+  /* ---------- 启动 ----------
+     评审 3.4-1「启动路由竞态」：路由决策前有一串 await，这期间任何把
+     #authView 显示出来的路径都会把已决定进主界面的用户扔回欢迎页。
+     改法：① 第一个 await 之前就定路由并 showMain()；② booted 让 boot() 幂等；
+     ③ 进过主界面后 showAuth() 失效，只有「返回登录页」放行。 */
+  let booted = false
+  let inMain = false
+
   async function boot() {
-    /* 本机覆盖层镜像（A3 中期）：先把 IndexedDB 里的本机设置补回 localStorage
-       （浏览器清过 localStorage 时能自己长回来），再挂上写穿钩子。
-       必须早于 applyTheme/applyUi —— 它们要读 ledger10_theme / ledger10_ui。 */
-    try {
-      if (window.Overlay) { await window.Overlay.restore(); window.Overlay.install() }
-    } catch (e) { /* 镜像失败不影响记账主流程 */ }
+    if (booted) return
+    booted = true
     applyTheme()
     applyUi()
     setupContainer()
@@ -1269,6 +1007,13 @@ window.App = (function () {
     bindMain()
     bindGlobalSafety()
     try { window.addEventListener('resize', onShellResize) } catch (e) { /* 忽略 */ }
+
+    /* 路由预判：不等任何网络，先把该进的界面亮出来。
+       游客标记还在就先进主界面，重活（useGuest / 迁移 / 拉云）都在后面慢慢做；
+       没有标记才留在欢迎页等用户选。 */
+    let lastMode = ''
+    try { lastMode = localStorage.getItem('ledger10_mode') || '' } catch (e) { /* 忽略 */ }
+    if (lastMode === 'guest') showMain()
 
     /* 应用锁：先解锁，再走后面的登录门禁 */
     if (lockConfig().on) {
@@ -1293,8 +1038,6 @@ window.App = (function () {
     if (session) {
       await enterApp(session)
     } else {
-      let lastMode = ''
-      try { lastMode = localStorage.getItem('ledger10_mode') || '' } catch (e) { /* 忽略 */ }
       if (lastMode === 'guest') await enterGuest()
       else showAuth()
     }
@@ -1313,9 +1056,7 @@ window.App = (function () {
 
     try {
       window.Cloud.onAuthChange((event, s) => {
-        /* 只有登录态才响应登出事件：游客模式本来就没有 session，
-           网络抖动时的误报 SIGNED_OUT 不该把人踢回登录页（实测复现过「刷新后回到欢迎页」） */
-        if (event === 'SIGNED_OUT' && window.DB && window.DB.mode === 'cloud') { showAuth() }
+        if (event === 'SIGNED_OUT') { showAuth() }
       })
     } catch (e) { /* 云 SDK 离线时跳过 */ }
 
@@ -1339,23 +1080,7 @@ window.App = (function () {
     }
   }
 
-  /* boot 的兜底包装：路由过程中任何未捕获异常都不能把用户留在白屏/骨架页。
-     有游客模式记录就直接进游客模式（纯本地，不需要网络），否则回登录页。 */
-  async function bootSafe() {
-    let lastMode = ''
-    try { lastMode = localStorage.getItem('ledger10_mode') || '' } catch (e) { /* 忽略 */ }
-    try {
-      await boot()
-    } catch (e) {
-      try {
-        if (window.__sgBootClear) window.__sgBootClear()
-        if (lastMode === 'guest') await enterGuest()
-        else showAuth()
-      } catch (e2) { /* 实在不行就停在首屏骨架，看门狗会给提示 */ }
-    }
-  }
-
-  document.addEventListener('DOMContentLoaded', bootSafe)
+  document.addEventListener('DOMContentLoaded', boot)
 
   /* 把「当前这一个月」的摘要回传给小程序宿主页。
      宿主在 <web-view bindmessage> 里接住并缓存，onShareAppMessage 时就能生成
@@ -1363,37 +1088,19 @@ window.App = (function () {
      微信只在分享 / 后退 / 组件销毁时才投递消息，所以这里不能当实时通道用。 */
   let lastSharePost = 0
   function notifyShareInfo() {
-    const env = window.Env
-    if (!env || !state.inMiniProgram || !env.postMessage) return
+    if (!state.inMiniProgram) return
     const t = Date.now()
     if (t - lastSharePost < 3000) return
     lastSharePost = t
-    let expense = 0
-    let income = 0
-    ;(state.txns || []).forEach(x => {
-      const account = S.allAccounts().find(a => a.id === x.account_id)
-      const c = F.toBase(F.toCents(x.amount), (account && account.currency) || 'CNY')
-      if (x.txn_type === 'expense') expense += c
-      else if (x.txn_type === 'income') income += c
-    })
-    env.postMessage({
-      action: 'summary',
-      month: state.year + '-' + F.pad2(state.month),
-      expense: F.yuan(expense),
-      income: F.yuan(income),
-      currency: F.baseCurrency(),
-      version: VERSION,
-    })
+    window.Lazy.need('mp').then(m => m && m.shareSummary(state)).catch(() => { /* 忽略 */ })
   }
 
   return {
     version: VERSION,
-    state, refresh, renderTab, renderOverview, setTab, shiftPeriod, drillBackToStats, enterApp, enterGuest, backToAuth, bindContentEvents,
+    state, refresh, renderTab, renderOverview, setTab, enterApp, enterGuest, backToAuth, bindContentEvents,
     themeMode, setThemeMode, applyTheme, uiSettings, setUiSettings, applyUi,
-    lockConfig, enableLock, disableLock, verifyPin, requireUnlock,
+    lockConfig, saveLock, enableLock, disableLock, verifyPin, requireUnlock, lockWaitMs,
     isStandalone, promptInstall, showUpdateBar, notifyShareInfo,
     inMiniProgram: () => state.inMiniProgram,
   }
 })()
-
-
