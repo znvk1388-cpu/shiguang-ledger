@@ -518,7 +518,6 @@ window.Sync = (function () {
       document.addEventListener('visibilitychange', () => { if (!document.hidden) kick() })
       window.addEventListener('focus', kick)
       window.addEventListener('pageshow', e => { if (e.persisted) kick() })
-      window.addEventListener('online', kick)
     } catch (e) { /* 忽略 */ }
     pullTimer = setInterval(() => { if (!document.hidden) autoPull('poll').catch(() => {}) }, POLL_MS)
     setTimeout(() => autoPull('boot').catch(() => {}), 1800)
@@ -534,7 +533,18 @@ window.Sync = (function () {
     install()
     try {
       /* 恢复联网：自动把待上传补传一次，不用用户再点 */
-      window.addEventListener('online', () => { setTimeout(() => { flush() }, 1200) })
+      const resume = async () => {
+        const db = window.DB
+        if (!online() || !db || db.mode !== 'cloud') return
+        const uid = db.state.uid
+        const cloud = window.Cloud
+        let session = await cloud.getSession()
+        if (!session && cloud.hasStoredSession()) session = await cloud.refreshSession()
+        if (!session || session.user?.id !== uid || db !== window.DB || db.mode !== 'cloud' || db.state.uid !== uid) return
+        if (!document.hidden) autoPull('visible').catch(() => {})
+        flush()
+      }
+      window.addEventListener('online', () => { setTimeout(() => { resume().catch(() => {}) }, 1200) })
     } catch (e) { /* 忽略 */ }
     /* 上次退出时还没传上去的，这次开机就补 —— 云端模式才有效 */
     setTimeout(() => { flush() }, 6000)

@@ -167,3 +167,34 @@ html[data-theme="dark"] .btn:not(.line):not(.ghost) { color:#101c33; }
 .period-bar.only-actions #nextBtn,
 .period-bar.only-actions #periodTitle,
 .period-bar.only-actions #scopeBtn { display: none; }
+/* Filtered records */
+.search-head { margin:-2px 0 10px; padding:0 4px 6px; min-width:0; border-bottom:1px solid var(--line); }
+.result-title,#resultAmounts,.search-head button,.tpl-use { display:flex; align-items:center; }
+.result-title { gap:8px; }
+.result-title b,.search-head button { flex:none; }
+.result-criteria { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.search-head button { min-height:40px; padding:0 4px; color:var(--brand); gap:3px; font-size:var(--fs-meta); font-weight:550; }
+.search-head button:active,.tpl-use:active { background:var(--brand-soft); }
+.search-head .sg-icon { width:16px; height:16px; }
+#resultAmounts { flex-wrap:wrap; gap:4px 16px; line-height:1.6; }
+#resultAmounts:not(:empty) { padding-bottom:4px; }
+.result-sum { min-width:0; overflow-wrap:anywhere; }
+.result-sum strong { font-size:var(--fs-title); color:var(--text); font-weight:650; }
+.result-sum .expense { color:var(--expense); }
+.result-sum .income { color:var(--income); }
+.sum-warning { color:var(--warn-ink); }
+#tplPanel:not(:empty) { margin:0 0 12px; border:1px solid var(--line); border-radius:var(--r-md); overflow:auto; max-height:min(270px,35vh); overscroll-behavior:contain; }
+#tplPanel .sheet-head { position:sticky; top:0; background:var(--card); margin:0; padding:6px 10px; }
+#tplPanel .sheet-title { font-size:var(--fs-body); }
+.list-item.tpl-item { padding:0 10px; }
+.tpl-use { gap:10px; min-height:52px; padding:9px 0; text-align:left; overflow-wrap:anywhere; }
+.tpl-use .ico { flex:none; color:var(--brand); background:var(--brand-soft); }
+.tpl-use .small { display:block; }
+@media (min-width:1080px) { .result-title { gap:12px; } #resultAmounts { gap:6px 24px; } }
+
+.editor-actions { display:flex; align-items:center; flex-wrap:wrap; column-gap:10px; padding:10px 0 calc(12px + var(--safe-b)); }
+.editor-actions > .btn { min-height:46px; }
+.editor-actions > .keypad-wrap { flex:0 0 100%; min-width:0; }
+@media (min-height:521px) {
+  .editor-actions { bottom:calc(-18px - var(--safe-b)); margin-bottom:calc(-18px - var(--safe-b)); }
+}

@@ -151,6 +151,13 @@ html[data-theme="dark"] #bootFallback i{border-color:#2b303a;border-top-color:#6
   <p class="auth-foot" id="authFoot"></p>
 </section>
 
+<section id="reconnectView" class="auth hidden" aria-labelledby="reconnectTitle">
+  <div class="auth-logo"><svg class="sg-icon s24" aria-hidden="true"><use href="assets/icons.svg#sun"></use></svg></div>
+  <h1 id="reconnectTitle">正在恢复云端登录</h1>
+  <p class="lead" role="status">网络恢复后会自动重试，请稍候。</p>
+  <button id="reconnectLogin" class="btn line block" type="button">返回登录选项</button>
+</section>
+
 <!-- ============ 应用锁 ============ -->
 <section id="lockView" class="auth hidden">
   <div class="auth-logo"><svg class="sg-icon s24" aria-hidden="true"><use href="assets/icons.svg#lock"></use></svg></div>

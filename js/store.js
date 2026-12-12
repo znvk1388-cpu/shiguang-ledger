@@ -290,7 +290,7 @@ window.Store = (function () {
         const cids = state.categories.filter(c => String(c.name || '').toLowerCase().indexOf(low) >= 0).map(c => c.id)
         if (cids.length) parts.push('category_id.in.(' + cids.join(',') + ')')
         const aids = state.accounts.filter(a => String(a.name || '').toLowerCase().indexOf(low) >= 0).map(a => a.id)
-        if (aids.length) parts.push('account_id.in.(' + aids.join(',') + ')')
+        if (aids.length) parts.push('account_id.in.(' + aids.join(',') + ')', 'to_account_id.in.(' + aids.join(',') + ')')
         const amt = Number(kw.replace(/[¥￥,，\s]/g, ''))
         if (isFinite(amt) && amt > 0) parts.push('amount.eq.' + amt)
         q = q.or(parts.join(','))

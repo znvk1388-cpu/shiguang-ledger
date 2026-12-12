@@ -8,6 +8,8 @@ window.Cloud = (function () {
     return {
       cloud: null, offline: true,
       getSession: async () => null,
+      hasStoredSession: () => false,
+      refreshSession: async () => null,
       sendPhoneCode: async () => offlineError(),
       verifyPhoneCode: async () => offlineError(),
       sendEmailCode: async () => offlineError(),
@@ -24,10 +26,23 @@ window.Cloud = (function () {
     }
   }
 
+  async function cloudFetch(url, options) {
+    const renewal = typeof url === 'string' && url.endsWith('/.cloud/auth/v1/token') &&
+      typeof options?.body === 'string' && options.body.includes('"grant_type":"refresh_token"')
+    if (!renewal || typeof AbortController === 'undefined') return fetch(url, options)
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15000)
+    try {
+      return await fetch(url, { ...options, signal: controller.signal })
+    } finally { clearTimeout(timer) }
+  }
+
   const cloud = WorkBuddyCloud.createWorkBuddyCloud({
     endpoint: cfg.endpoint,
     oauthRelayBaseUrl: cfg.oauthRelayBaseUrl,
     publishableKey: cfg.publishableKey,
+    fetch: cloudFetch,
   })
 
   /* ---- 会话 ---- */
@@ -35,6 +50,21 @@ window.Cloud = (function () {
     const { data, error } = await cloud.auth.getSession()
     if (error) return null
     return data || null
+  }
+
+  // SDK 初始事件能区分「无会话」和「续期暂时失败」，这里只读取是否存在。
+  function hasStoredSession() {
+    let saved = false
+    const unsubscribe = cloud.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION') saved = Boolean(session)
+    })
+    unsubscribe()
+    return saved
+  }
+
+  async function refreshSession() {
+    const { data, error } = await cloud.auth.refreshSession()
+    return error ? null : data || null
   }
 
   let pendingOtp = null
@@ -175,7 +205,7 @@ window.Cloud = (function () {
 
   return {
     cloud,
-    getSession, sendPhoneCode, verifyPhoneCode, sendEmailCode, verifyEmailCode,
+    getSession, hasStoredSession, refreshSession, sendPhoneCode, verifyPhoneCode, sendEmailCode, verifyEmailCode,
     signInWithPassword, wechatLogin, handleWechatCallback, signOut, onAuthChange,
     signedUrl, userPath,
     listModels, chat,

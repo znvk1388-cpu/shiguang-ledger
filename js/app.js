@@ -7,7 +7,7 @@ window.App = (function () {
   const $$ = UI.$$
 
   const now = new Date()
-  const VERSION = '1.27.2'
+  const VERSION = '1.28.0'
   const state = {
     /* 运行容器：true 表示页面被微信小程序的 <web-view> 承载。
        小程序的 web-view 里没有地址栏、PWA 安装无意义、OAuth 跳转会被拦截，
@@ -337,7 +337,10 @@ window.App = (function () {
     try { wide = window.matchMedia('(min-width: 1080px)').matches } catch (e) { wide = false }
     const inContent = content.querySelector(':scope > .budget-card')
     const inRail = ov.querySelector(':scope > .budget-card')
-    if (wide && inContent) ov.appendChild(inContent)
+    if (wide && inContent) {
+      if (inRail) inRail.remove()
+      ov.appendChild(inContent)
+    }
     else if (!wide && inRail) content.insertBefore(inRail, content.firstChild)
     shell.classList.toggle('has-aside', ov.children.length > 0)
   }
@@ -441,18 +444,33 @@ window.App = (function () {
       })
     })
     const fApply = $('#fApply')
-    if (fApply) {
-      bindOnce(fApply, 'click', () => {
-        state.filters.minAmount = ($('#fMinAmt') || {}).value || ''
-        state.filters.maxAmount = ($('#fMaxAmt') || {}).value || ''
-        state.filters.tag = (($('#fTag') || {}).value || '').trim()
-        renderTab()
+    const readFields = () => {
+      const lo = $('#fMinAmt'), hi = $('#fMaxAmt')
+      for (const el of [lo, hi]) {
+        if (!el.validity.valid) {
+          UI.toast('金额需为非负数，最多两位小数')
+          el.focus()
+          return false
+        }
+      }
+      if (lo.value && hi.value && Number(lo.value) > Number(hi.value)) {
+        UI.toast('最小金额不能高于最大金额')
+        hi.focus()
+        return false
+      }
+      Object.assign(state.filters, {
+        minAmount: lo.value, maxAmount: hi.value, tag: $('#fTag').value.trim(),
+        keyword: $('#kwInput').value.trim(),
       })
+      return true
+    }
+    if (fApply) {
+      bindOnce(fApply, 'click', () => { if (readFields()) renderTab() })
       /* 面板内三个输入框回车即应用（桌面键盘习惯，移动端「完成」同样触发） */
       ;['#fMinAmt', '#fMaxAmt', '#fTag'].forEach(sel => {
         const el = $(sel)
         if (el) bindOnce(el, 'keydown', e => {
-          if (e.key === 'Enter') { e.preventDefault(); fApply.click() }
+          if (!e.isComposing && e.key === 'Enter') { e.preventDefault(); fApply.click() }
         })
       })
     }
@@ -469,6 +487,8 @@ window.App = (function () {
     const fSaveView = $('#fSaveView')
     if (fSaveView) {
       bindOnce(fSaveView, 'click', () => {
+        if (!readFields()) return
+        renderTab()
         if (!UI.filterActive(state.filters)) { UI.toast('先设置筛选条件，再保存为视图'); return }
         UI.openViewsSheet(state)
       })
@@ -504,6 +524,7 @@ window.App = (function () {
         more.disabled = true
         more.textContent = '加载中…'
         await UI.loadMore(state)
+        syncShellLayout()
       })
     }
     const kw = $('#kwInput')
@@ -513,16 +534,25 @@ window.App = (function () {
          否则每敲一个字母就整块重绘 + 抢回光标，输入框会被打断。 */
       let composing = false
       const commit = () => {
+        if (!kw.isConnected || state.tab !== 'home' || composing) return
         state.filters.keyword = kw.value.trim()
-        if (state.tab !== 'home') return
+        state.loaded = state.pageSize
         const focused = document.activeElement === kw
         const pos = kw.selectionStart
-        UI.renderHome(state).then(() => {
-          bindContentEvents()
+        renderTab().then(() => {
+          if (state.tab !== 'home' || kw.isConnected || $('.dlg.on') || $('#sheet.on')) return
           const next = $('#kwInput')
-          if (focused && next) { next.focus({ preventScroll: true }); try { next.setSelectionRange(pos, pos) } catch (e) {} }
+          if (focused && next && next.value === kw.value.trim() && document.activeElement === document.body) { next.focus({ preventScroll: true }); try { next.setSelectionRange(pos, pos) } catch (e) {} }
         })
       }
+      bindOnce(kw, 'keydown', e => {
+        if (e.key === 'Enter' && !e.isComposing && !composing) {
+          e.preventDefault()
+          clearTimeout(timer)
+          kw.blur()
+          commit()
+        }
+      })
       bindOnce(kw, 'compositionstart', () => { composing = true; clearTimeout(timer) })
       bindOnce(kw, 'compositionend', () => { composing = false; clearTimeout(timer); timer = setTimeout(commit, 120) })
       bindOnce(kw, 'input', () => {
@@ -893,7 +923,7 @@ window.App = (function () {
       /* 图表里的金额由渲染层决定是否遮罩，需要重绘一次 */
       refresh()
     })
-    /* Esc 关闭任意弹层（记账弹窗自身也监听，重复调用无副作用） */
+    /* Esc 统一关闭当前弹层。 */
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return
       const sheet = $('#sheet')
@@ -993,6 +1023,58 @@ window.App = (function () {
   let booted = false
   let inMain = false
 
+  async function restoreCloudSession(allowRecovery) {
+    const cloud = window.Cloud
+    let session = null
+    if (navigator.onLine !== false) {
+      try { session = await cloud.getSession() } catch (e) { /* 仍可检查本机保存的会话 */ }
+    }
+    if (session || !allowRecovery || !cloud.hasStoredSession()) return session
+
+    const view = $('#reconnectView')
+    const login = $('#reconnectLogin')
+    if (window.__sgBootClear) window.__sgBootClear()
+    view.classList.remove('hidden')
+
+    return new Promise(resolve => {
+      let retryTimer
+      let pending = false
+      let finished = false
+
+      function finish(restored) {
+        finished = true
+        clearTimeout(retryTimer)
+        window.removeEventListener('online', retry)
+        login.removeEventListener('click', cancel)
+        view.classList.add('hidden')
+        resolve(restored)
+      }
+
+      function cancel() { finish(null) }
+
+      async function retry() {
+        if (finished || pending || navigator.onLine === false) return
+        clearTimeout(retryTimer)
+        pending = true
+        // 等旧请求结算后再开放手动登录，防止迟到的拒绝清除新会话。
+        login.disabled = true
+        let restored = null
+        try { restored = await cloud.refreshSession() } catch (e) { /* 下次继续 */ }
+        pending = false
+        login.disabled = false
+        if (finished) return
+        // WorkBuddy 拒绝续期凭证时才会清除 SDK 会话。
+        if (restored || !cloud.hasStoredSession()) finish(restored)
+        else retryTimer = setTimeout(retry, 60000)
+      }
+
+      window.addEventListener('online', retry)
+      login.addEventListener('click', cancel)
+      // 后端恢复时浏览器不一定会触发 online，连接正常时定期再试。
+      if (navigator.onLine !== false) retryTimer = setTimeout(retry, 60000)
+    })
+  }
+
   async function boot() {
     if (booted) return
     booted = true
@@ -1030,10 +1112,7 @@ window.App = (function () {
       }
     } catch (e) { /* 非回调访问，正常继续 */ }
 
-    let session = null
-    try {
-      session = await window.Cloud.getSession()
-    } catch (e) { session = null }
+    const session = await restoreCloudSession(lastMode !== 'guest')
 
     if (session) {
       await enterApp(session)

@@ -216,7 +216,7 @@ window.UI = (function () {
     if (draft.freq) return true
     if (draft.reimbStatus !== draft._reim0) return true
     const re = document.getElementById('reimExpect')
-    if (re && re.value.trim() !== String(draft.reimbExpect == null ? '' : draft.reimbExpect).trim()) return true
+    if (re && re.value.trim() !== draft._expect0) return true
     if ((draft.newFiles && draft.newFiles.length) || (draft.keepAtts || []).length !== draft._atts0) return true
     return false
   }
@@ -579,10 +579,7 @@ window.UI = (function () {
 
   /* ---------- 空状态：区分「首次使用」「本期无记录」「筛选无结果」 ---------- */
   async function emptyStateHtml(st) {
-    const f = st.filters || {}
-    const filtered = !!(f.type || f.accountId || f.categoryId || f.keyword || f.tag ||
-      f.minAmount || f.maxAmount || f.reimbursable)
-    if (filtered) {
+    if (filterActive(st.filters || {})) {
       return '<div class="empty"><div class="big">' + ic('search') + '</div><div>没有符合条件的记录</div>' +
         '<div class="small" style="margin-top:6px">试试放宽条件，或清空筛选</div>' +
         '<button class="btn sm line" id="emptyClearFilter" style="margin-top:12px">清空筛选条件</button></div>'
@@ -610,13 +607,15 @@ window.UI = (function () {
       '<div class="small" style="margin-top:6px">点下方 ＋ 记第一笔</div></div>'
   }
 
+  function clearFilters(st) {
+    Object.assign(st.filters, { type: '', accountId: null, categoryId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false })
+    st.filterOpen = false
+    window.App.renderTab()
+  }
+
   function bindEmptyState(st) {
     const clear = $('#emptyClearFilter')
-    if (clear) clear.addEventListener('click', () => {
-      Object.assign(st.filters, { type: '', accountId: null, categoryId: null, keyword: '', tag: '', minAmount: '', maxAmount: '', reimbursable: false })
-      st.filterOpen = false
-      renderHome(st).then(() => window.App.bindContentEvents())
-    })
+    if (clear) clear.onclick = () => clearFilters(st)
     const add = $('#emptyAdd')
     if (add) add.addEventListener('click', () => openEditor(null))
     const bud = $('#emptyBudget')
@@ -704,22 +703,119 @@ window.UI = (function () {
       '<button class="btn sm line" id="bkDismiss">今天不再提醒</button></div>'
   }
 
+  /* 筛选只改变明细，页顶的账本概览仍表示整个期间。列表、月历、保存的视图共用同一套口径。 */
+  function ledgerAmounts() {
+    const currencies = new Map(S.allAccounts().map(a => [a.id, a.currency || 'CNY']))
+    const base = F.baseCurrency()
+    const code = t => currencies.get(t.account_id) || 'CNY'
+    return {
+      base, code, symbol: esc(F.currencySym(base)),
+      cents: t => F.toBase(F.toCents(t.amount), code(t)),
+    }
+  }
+
+  function resultHead(st, res) {
+    if (!filterActive(st.filters)) return ''
+    const caption = document.body.classList.contains('privacy') ? '已筛选' : esc(filterSummary(st.filters))
+    return '<section class="search-head" aria-label="筛选结果">' +
+      '<div class="result-title"><b>共 ' + res.total + ' 笔</b>' +
+      '<span class="result-criteria">' + caption + '</span>' +
+      '<button id="saveResults" aria-label="把本次筛选保存为视图">' + ic('star') + '保存</button>' +
+      '<button id="clearResults" aria-label="清空全部筛选">清空</button></div>' +
+      '<div id="resultAmounts" role="status" aria-live="polite"></div></section>'
+  }
+
+  function daySum(exp, inc) {
+    return (exp ? '支 ' + F.yuan(exp) : '') + (exp && inc ? '　' : '') + (inc ? '收 ' + F.yuan(inc) : '')
+  }
+
+  function bindResults(st, opt, res, amounts, current, lastDay) {
+    const box = $('#resultAmounts')
+    if (!box) return
+    $('#clearResults').onclick = () => clearFilters(st)
+    $('#saveResults').onclick = () => openViewsSheet(st)
+    if (!res.rows.length) return
+    const labels = [['expense', '支出'], ['income', '收入'], ['transfer', '转账']]
+    function add(batch, sum) {
+      for (const t of batch) {
+        if (amounts.code(t) !== amounts.base) sum.converted = true
+        sum[t.txn_type] = (sum[t.txn_type] || 0) + amounts.cents(t)
+      }
+    }
+    function show(sum, status) {
+      box.innerHTML = labels.filter(([k]) => sum[k] != null).map(([k,label]) =>
+        '<span class="result-sum">' + label + ' <strong class="num ' + k + '">' +
+        amounts.symbol + F.yuan(sum[k]) + '</strong></span>').join('') +
+        (sum.converted ? '<span>已折算为 ' + esc(amounts.base) + '</span>' : '') + (status || '')
+    }
+    const page = Object.create(null)
+    add(res.rows, page)
+    if (res.rows.length === res.total) { show(page); return }
+    /* 仅补查必要列，逐页累加。数量不符、网络失败或重复行都不能把小计标成总额。 */
+    async function complete() {
+      box.textContent = '正在汇总全部记录…'
+      const sums = Object.assign(Object.create(null), page)
+      const ids = new Set(res.rows.map(t => t.id))
+      const tail = Object.create(null)
+      if (lastDay) add(lastDay.items, tail)
+      let offset = res.rows.length
+      try {
+        while (offset < res.total && box.isConnected && current()) {
+          const limit = Math.min(res.total - offset, S.mode === 'guest' ? Infinity : 1000)
+          const next = await S.listTransactions({ ...opt, offset, limit, cols: 'id,txn_type,amount,account_id,occurred_at' })
+          if (!box.isConnected || !current()) return
+          if (next.total !== res.total || !next.rows.length) throw Error('记录数变化')
+          next.rows.forEach(t => ids.add(t.id))
+          offset += next.rows.length
+          if (ids.size !== offset) throw Error('分页重复')
+          add(next.rows, sums)
+          if (lastDay) add(next.rows.filter(t => F.isoDay(t.occurred_at) === lastDay.day), tail)
+        }
+        if (!box.isConnected || !current()) return
+        if (offset !== res.total) throw Error('汇总不完整')
+        show(sums)
+        const day = $('#partialDay')
+        if (lastDay && day) day.textContent = daySum(tail.expense, tail.income)
+      } catch (err) {
+        if (!box.isConnected || !current()) return
+        show(page, '<span class="sum-warning">仅显示前 ' + res.rows.length +
+          ' 笔小计</span><button id="retryResults">重试</button>')
+        $('#retryResults').onclick = () => window.App.renderTab()
+      }
+    }
+    complete()
+  }
+
+  let homeRevision = 0
   async function renderHome(st) {
+    const revision = ++homeRevision
+    const input = $('#kwInput')
+    const typed = input && input.value
+    const source = S.state
+    const book = S.activeBookId()
+    const current = () => homeRevision === revision && (!st.tab || st.tab === 'home') &&
+      source === S.state && book === S.activeBookId() && (!input || !input.isConnected || typed === input.value)
+    const opt = homeOpt(st)
+    const amounts = ledgerAmounts()
+
     const banner = pendingBanner() + backupBanner() + (await dueBanner(st)) + (await reminderBanner(st))
     const bCard = homeShow('budget') ? await budgetExecCard(st) : ''
+    if (!current()) return
     const toggle = '<div class="view-toggle" id="viewToggle">' +
       '<button class="' + (st.homeView !== 'cal' ? 'on' : '') + '" data-hv="list">' + ic('list') + '<span class="vt-t">列表</span></button>' +
       '<button class="' + (st.homeView === 'cal' ? 'on' : '') + '" data-hv="cal">' + ic('calendar') + '<span class="vt-t">日历</span></button></div>'
 
     if (st.homeView === 'cal') {
-      await renderCalendar(st, banner + bCard, toggle)
+      await renderCalendar(st, banner + bCard, toggle, opt, amounts, current)
       return
     }
 
     let res
     try {
-      res = await S.listTransactions(homeOpt(st))
+      res = await S.listTransactions(opt)
+      if (!current()) return
     } catch (e) {
+      if (!current()) return
       $('#content').innerHTML = bCard + '<div class="empty"><div class="big">' + ic('alert') + '</div>加载失败：' + esc(e.message || '请检查网络') + '</div>'
       bindBudgetCard()
       return
@@ -728,9 +824,11 @@ window.UI = (function () {
     st.total = res.total
 
     await reimbPending()
+    if (!current()) return
     const filterBar = renderFilterBar(st, toggle)
     if (!res.rows.length) {
       const emptyHtml = await emptyStateHtml(st)
+      if (!current()) return
       /* 首次使用（账本全空）时把引导卡提到预算卡之前，保证「记第一笔」在首屏可见；
          本期无记录 / 筛选无结果时预算卡仍在前——此时用户已有数据，更关心预算执行 */
       const firstRun = emptyHtml.indexOf('onboard-card') >= 0
@@ -740,7 +838,7 @@ window.UI = (function () {
          看起来像页面没加载完。 */
       $('#content').innerHTML = firstRun
         ? banner + '<div class="home-empty">' + emptyHtml + '</div>'
-        : banner + bCard + emptyHtml + filterBar
+        : banner + bCard + filterBar + emptyHtml
       bindReminderEvents(st)
       bindHomeTools(st)
       bindBudgetCard()
@@ -749,37 +847,25 @@ window.UI = (function () {
     }
 
     const atts = await S.listAttachments(res.rows.map(t => t.id))
+    if (!current()) return
     st.attachments = atts
 
     const groups = groupByDay(res.rows)
-    /* 搜索结果头：原来只给了列表，没有「共几笔 / 合计多少」，用户不知道搜全了没有 */
-    const kw = (st.filters.keyword || '').trim()
-    let searchHead = ''
-    if (kw) {
-      let se = 0
-      let si = 0
-      res.rows.forEach(t => {
-        const c = F.toCents(t.amount)
-        if (t.txn_type === 'expense') se += c
-        else if (t.txn_type === 'income') si += c
-      })
-      searchHead = '<div class="search-head">「' + esc(kw) + '」共 <b>' + res.total + '</b> 笔' +
-        (res.total > res.rows.length ? '（已显示 ' + res.rows.length + ' 笔）' : '') +
-        ' · 支出 <span class="num">¥' + F.yuan(se) + '</span>' +
-        (si ? ' · 收入 <span class="num">¥' + F.yuan(si) + '</span>' : '') + '</div>'
-    }
+    const searchHead = resultHead(st, res)
     let html = banner + bCard + filterBar + searchHead
-    html += groups.map(g => {
+    html += groups.map((g, index) => {
       let dayExp = 0
       let dayInc = 0
       g.items.forEach(t => {
-        const c = F.toCents(t.amount)
+        const c = amounts.cents(t)
         if (t.txn_type === 'expense') dayExp += c
         else if (t.txn_type === 'income') dayInc += c
       })
       const head = '<div class="day-head"><span>' + F.humanDay(g.items[0].occurred_at) + '</span>' +
-        '<span class="num">' + (dayExp ? '支 ' + F.yuan(dayExp) : '') + (dayExp && dayInc ? '　' : '') + (dayInc ? '收 ' + F.yuan(dayInc) : '') + '</span></div>'
-      const body = '<div class="card" style="padding:0">' + g.items.map(t => txnRow(t, atts[t.id] || [])).join('') + '</div>'
+        (index === groups.length - 1 && res.total > res.rows.length
+          ? '<span class="num" id="partialDay">' + (dayExp || dayInc ? '已显示 · ' : '')
+          : '<span class="num">') + daySum(dayExp, dayInc) + '</span></div>'
+      const body = '<div class="card" style="padding:0">' + g.items.map(t => txnRow(t, atts[t.id] || [], amounts)).join('') + '</div>'
       return '<div class="day-group">' + head + body + '</div>'
     }).join('')
 
@@ -787,6 +873,7 @@ window.UI = (function () {
       html += '<button class="btn line block" id="loadMore" style="margin-top:4px">加载更多（共 ' + res.total + ' 笔，已显示 ' + res.rows.length + '）</button>'
     }
     $('#content').innerHTML = html
+    if (searchHead) bindResults(st, opt, res, amounts, current, groups[groups.length - 1])
     fillImages(st)
     bindTxnClicks()
     bindReminderEvents(st)
@@ -867,16 +954,17 @@ window.UI = (function () {
   }
 
   /* ---------- 月历视图（鲨鱼式） ---------- */
-  async function renderCalendar(st, banner, toggle) {
+  async function renderCalendar(st, banner, toggle, opt, amounts, current) {
     if (st.scope !== 'month') {
       $('#content').innerHTML = banner + '<div class="card"><div class="between"><b>日历视图</b>' + toggle + '</div>' +
         '<div class="empty" style="padding:24px">日历视图只在「月」范围内可用，点右上角切回月</div></div>'
       bindBudgetCard()
       return
     }
-    const from = F.iso(F.monthStart(st.year, st.month))
-    const to = F.iso(F.monthEnd(st.year, st.month))
-    const res = await S.listTransactions({ from, to, limit: 5000 })
+    const res = await S.listTransactions({ ...opt, limit: 100000 })
+    if (!current()) return
+    if (res.rows.length < res.total) throw Error('月历记录未能全部加载，请缩小筛选范围')
+    st.total = res.total
     const daily = {}
     /* 分类查一次就够：原来每条目都调 S.category()（全表扫描），几千笔就是几十万次比较 */
     const catCache = new Map()
@@ -889,7 +977,7 @@ window.UI = (function () {
     res.rows.forEach(t => {
       const k = F.isoDay(t.occurred_at)
       if (!daily[k]) daily[k] = { exp: 0, inc: 0, items: [] }
-      const c = F.toCents(t.amount)
+      const c = amounts.cents(t)
       if (t.txn_type === 'expense') daily[k].exp += c
       else if (t.txn_type === 'income') daily[k].inc += c
       daily[k].items.push(t)
@@ -935,7 +1023,7 @@ window.UI = (function () {
       }
       /* 无障碍：纯 div + click 键盘根本进不去。加 role/tabindex 与可读的日期金额，
          Enter / 空格 也能选中（绑定在下面的 keydown 里）。 */
-      const dayTxt = key + (v && v.exp ? ' 支出 ¥' + F.yuan(v.exp) : '') + (v && v.inc ? ' 收入 ¥' + F.yuan(v.inc) : '')
+      const dayTxt = document.body.classList.contains('privacy') ? key : key + (v && v.exp ? ' 支出 ' + amounts.symbol + F.yuan(v.exp) : '') + (v && v.inc ? ' 收入 ' + amounts.symbol + F.yuan(v.inc) : '')
       cells += '<div class="cal-cell' + (inMonth ? '' : ' other') + (key === todayKey ? ' today' : '') +
         (st.calDay === key ? ' sel' : '') + (heat ? ' h' + heat : '') + '" data-day="' + key + '"' +
         ' role="button" tabindex="0" aria-label="' + dayTxt + '" aria-pressed="' + (st.calDay === key ? 'true' : 'false') + '"' +
@@ -953,12 +1041,13 @@ window.UI = (function () {
     if (st.calDay && daily[st.calDay]) {
       const dd = daily[st.calDay]
       const atts = await S.listAttachments(dd.items.map(t => t.id))
+      if (!current()) return
       st.attachments = atts
       st.txns = dd.items
-      const sumTxt = (dd.exp ? '支 ' + F.yuan(dd.exp) : '') + (dd.exp && dd.inc ? '　' : '') + (dd.inc ? '收 ' + F.yuan(dd.inc) : '')
+      const sumTxt = daySum(dd.exp, dd.inc)
       dayList = '<div class="day-head" style="margin-top:4px"><span>' + F.humanDay(st.calDay + 'T12:00') + '</span>' +
         '<span class="num">' + sumTxt + '</span></div>' +
-        '<div class="card" style="padding:0">' + dd.items.map(t => txnRow(t, atts[t.id] || [])).join('') + '</div>'
+        '<div class="card" style="padding:0">' + dd.items.map(t => txnRow(t, atts[t.id] || [], amounts)).join('') + '</div>'
     } else if (st.calDay) {
       st.txns = []
       dayList = '<div class="empty" style="padding:18px">这一天没有记录</div>'
@@ -966,10 +1055,11 @@ window.UI = (function () {
       st.txns = res.rows
     }
 
-    $('#content').innerHTML = banner +
+    $('#content').innerHTML = banner + resultHead(st, res) +
       '<div class="card"><div class="between" style="margin-bottom:8px"><b>' + st.year + '年' + st.month + '月</b>' + toggle + '</div>' +
       '<div class="cal-grid">' + heads + cells + '</div></div>' +
       dayList
+    bindResults(st, opt, res, amounts, current)
     $$('#content .cal-cell').forEach(c => {
       const pick = () => {
         const key = c.getAttribute('data-day')
@@ -1000,7 +1090,9 @@ window.UI = (function () {
     return order.map(k => ({ day: k, items: map[k] }))
   }
 
-  function txnRow(t, atts) {
+  function txnRow(t, atts, amounts) {
+    const currency = amounts.code(t)
+    const unit = currency === 'CNY' && amounts.base === 'CNY' ? '' : esc(F.currencySym(currency))
     const cat = t.category_id ? S.category(t.category_id) : null
     const icon = cat ? (cat.icon || '📦') : (t.txn_type === 'transfer' ? '🔄' : t.txn_type === 'income' ? '💰' : '📦')
     const color = cat ? (cat.color || '#8a93a6') : (t.txn_type === 'transfer' ? '#7c5cff' : '#8a93a6')
@@ -1028,7 +1120,7 @@ window.UI = (function () {
       '<div class="grow"><div class="ellipsis">' + hl(name) + reim + auto + '</div>' +
       '<div class="small muted ellipsis">' + hl(sub) + '</div></div>' +
       thumbs +
-      '<div class="amt ' + t.txn_type + ' num">' + sign + F.yuan(F.toCents(t.amount)) + '</div>' +
+      '<div class="amt ' + t.txn_type + ' num">' + sign + unit + F.yuan(F.toCents(t.amount)) + '</div>' +
       '</div>'
   }
 
@@ -1113,15 +1205,15 @@ window.UI = (function () {
     const panel = st.filterOpen
       ? '<div class="filter-panel">' +
         '<div class="row" style="gap:8px">' +
-        '<input id="fMinAmt" class="input" style="height:38px" type="number" inputmode="decimal" placeholder="最小金额" value="' + esc(f.minAmount || '') + '">' +
+        '<input id="fMinAmt" class="input" style="height:38px" type="number" min="0" step="0.01" inputmode="decimal" aria-label="最小金额" placeholder="最小金额" value="' + esc(f.minAmount || '') + '">' +
         '<span class="muted">—</span>' +
-        '<input id="fMaxAmt" class="input" style="height:38px" type="number" inputmode="decimal" placeholder="最大金额" value="' + esc(f.maxAmount || '') + '">' +
+        '<input id="fMaxAmt" class="input" style="height:38px" type="number" min="0" step="0.01" inputmode="decimal" aria-label="最大金额" placeholder="最大金额" value="' + esc(f.maxAmount || '') + '">' +
         '</div>' +
         '<div class="row" style="gap:8px;margin-top:8px">' +
-        '<input id="fTag" class="input grow" style="height:38px" placeholder="按标签筛选，如「聚餐」" value="' + esc(f.tag || '') + '">' +
+        '<input id="fTag" aria-label="按标签筛选" class="input grow" style="height:38px" placeholder="按标签筛选，如「聚餐」" value="' + esc(f.tag || '') + '">' +
         '<button class="btn sm" id="fApply" style="flex:none">应用</button>' +
         '<button class="btn sm line" id="fClear" style="flex:none">清空</button>' +
-        '<button class="btn sm line" id="fSaveView" style="flex:none" title="把当前筛选保存成一键视图">' + ic('star') + '</button>' +
+        '<button class="btn sm line" id="fSaveView" aria-label="保存为视图" style="flex:none" title="把当前筛选保存成一键视图">' + ic('star') + '</button>' +
         '</div></div>'
       : ''
     return '<div class="card filter-bar">' +
@@ -1177,7 +1269,7 @@ window.UI = (function () {
     }, v.f)
     st.filterOpen = false
     closeSheet()
-    renderHome(st).then(() => window.App.bindContentEvents())
+    window.App.renderTab()
   }
   function openViewsSheet(st) {
     const list = viewsLoad()
@@ -1211,7 +1303,7 @@ window.UI = (function () {
         list2.unshift({ id: 'v' + Date.now().toString(36), name: nm, f: f, at: Date.now() })
         viewsSave(list2)
         toast('视图「' + nm + '」已保存')
-        renderHome(st).then(() => window.App.bindContentEvents())
+        window.App.renderTab()
         openViewsSheet(st)
       })
     })
@@ -1225,7 +1317,7 @@ window.UI = (function () {
           if (!ok) return
           viewsSave(viewsLoad().filter(x => x.id !== id))
           toast('视图已删除')
-          renderHome(st).then(() => window.App.bindContentEvents())
+          window.App.renderTab()
           openViewsSheet(st)
         })
       }))
@@ -2647,6 +2739,7 @@ window.UI = (function () {
     draft._acc0 = draft.accountId
     draft._toAcc0 = draft.toAccountId
     draft._reim0 = draft.reimbStatus
+    draft._expect0 = draft.reimbExpect
     draft._atts0 = (draft.keepAtts || []).length
 
     /* 预填（AI 识别结果 / 规则命中 / 模板）——只在新建时生效，不覆盖已有账目 */
@@ -2668,16 +2761,15 @@ window.UI = (function () {
     }
 
     renderEditor(editing ? txn.id : null)
-
-    /* Esc 关闭（只在记账弹窗还开着时生效，避免监听泄漏） */
-    const onKey = e => {
-      if (!sheetOpen || !$('#edSave')) { document.removeEventListener('keydown', onKey); return }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEditor(editing ? txn.id : null) }
-      if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); closeSheet() }
-    }
-    document.addEventListener('keydown', onKey)
   }
 
+  /* 只绑定一次，始终点击当前编辑器的保存按钮，不捕获历史记录的 id。Esc 交给应用统一处理。 */
+  if (typeof document !== 'undefined') document.addEventListener('keydown', e => {
+    if (!sheetOpen || e.defaultPrevented || e.isComposing || e.repeat ||
+        e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return
+    const save = $('#edSave')
+    if (save) { e.preventDefault(); save.click() }
+  })
   /* 规则引擎：命中后只填补空白字段，不覆盖用户已经选好的分类 / 账户 */
   function applySmartRules(silent, explicit) {
     if (!window.Smart || (draft.aiReview && !explicit)) return []
@@ -2716,6 +2808,8 @@ window.UI = (function () {
     if (tags) draft.tags = tags.value
     const time = $('#timeInput')
     if (time) draft.occurred = time.value
+    const expect = $('#reimExpect')
+    if (expect) draft.reimbExpect = expect.value
   }
 
   /* 分类单元格点击绑定：带「只绑一次」守卫（原地同步会重复建单元格，不能重复绑） */
@@ -2925,17 +3019,19 @@ window.UI = (function () {
     openSheet(
       '<div class="sheet-head"><span class="sheet-title">' + (editingId ? '编辑记录' : '记一笔') + '</span>' +
       '<span class="row" style="gap:6px;flex:none">' +
+      (!editingId ? '<button class="btn sm line" id="tplPickBtn" aria-label="套用模板" aria-controls="tplPanel" aria-expanded="false">模板</button>' : '') +
       '<button id="edMore" class="btn sm line" aria-label="更多操作" aria-haspopup="true" aria-expanded="false">⋯</button>' +
       '<button id="edClose" class="btn sm line">关闭</button></span></div>' +
       '<div class="ed-menu hidden" id="edMenu">' +
       (!editingId ? '<button class="btn sm line block" id="edContinue">保存，再记一笔</button>' : '') +
       '<button class="btn sm line block" id="edTpl">' + ic('star') + ' 存为模板</button>' +
-      '<button class="btn sm line block" id="tplPickBtn">' + ic('star') + ' 套用模板</button>' +
+      (editingId ? '<button class="btn sm line block" id="tplPickBtn">' + ic('star') + ' 套用模板</button>' : '') +
       '<button class="btn sm line block" id="edRuleBtn">' + ic('wand') + ' 按规则填充</button>' +
       '<button class="btn sm line block" id="edRuleCfg">' + ic('settings') + ' 规则设置</button>' +
       (editingId ? '<button class="btn sm line block" id="edDup">复制再记一笔</button>' : '') +
       (editingId ? '<button class="btn danger block" id="edDelete">删除这笔</button>' : '') +
       '</div>' +
+      '<div id="tplPanel"></div>' +
       '<div class="seg" id="typeSeg">' + typeSeg + '</div>' +
       (draft.aiReview && draft.aiCurrency ? '<div class="small muted">本次识别币种：' + esc(draft.aiCurrency) + '，请选择同币种账户；不会自动换算。</div>' : '') +
       '<div class="amount-box" id="amtBox"><span class="sym">' + (draft.aiReview && draft.aiCurrency ? esc(F.currencySym(draft.aiCurrency)) : '¥') + '</span>' +
@@ -2957,7 +3053,7 @@ window.UI = (function () {
       imgBlock +
       '</div>' +
       '<div class="err" id="edErr" role="alert"></div>' +
-      '<div class="sheet-foot">' +
+      '<div class="sheet-foot editor-actions">' +
       /* 全弹层只有一个「保存」。键盘贴着它展开，右下角是「完成」（只收起键盘）。
          v1.27：新增态左边加一个「再记」（保存后不关弹层接着记下一笔），
          原来它只在 ⋯ 菜单里，连记场景要多点两次才发现；宽度固定不挤压主按钮，
@@ -3043,8 +3139,7 @@ window.UI = (function () {
     $$('#reimChips .chip').forEach(b => {
       b.addEventListener('click', () => {
         syncDraftFromInputs()
-        const ex = $('#reimExpect')
-        if (ex) draft.reimbExpect = ex.value
+
         draft.reimbStatus = b.getAttribute('data-reim') || ''
         draft.reimbursable = !!draft.reimbStatus
         renderEditor(editingId)
@@ -3052,12 +3147,14 @@ window.UI = (function () {
     })
     $('#pickImg').addEventListener('click', () => $('#fileInput').click())
     $('#fileInput').addEventListener('change', e => {
+      syncDraftFromInputs()
       const files = Array.prototype.slice.call(e.target.files || [])
       files.forEach(f => draft.newFiles.push({ file: f, url: URL.createObjectURL(f) }))
       renderEditor(editingId)
     })
     $$('[data-removenew]').forEach(b => {
       b.addEventListener('click', () => {
+        syncDraftFromInputs()
         const i = Number(b.getAttribute('data-removenew'))
         const gone = draft.newFiles.splice(i, 1)[0]
         if (gone) { try { URL.revokeObjectURL(gone.url) } catch (e) { /* 忽略 */ } }
@@ -3074,6 +3171,8 @@ window.UI = (function () {
         b.disabled = true
         try {
           await S.removeAttachment(id, path)
+          if (!sheetOpen || !b.isConnected) return
+          syncDraftFromInputs()
           draft.keepAtts = draft.keepAtts.filter(a => a.id !== id)
           renderEditor(editingId)
         } catch (e) {
@@ -3098,6 +3197,10 @@ window.UI = (function () {
     if (moreOp && edMenu) {
       moreOp.addEventListener('click', () => {
         const on = edMenu.classList.contains('hidden')
+        if (on && $('#tplPanel').childElementCount) {
+          $('#tplPanel').replaceChildren()
+          $('#tplPickBtn').setAttribute('aria-expanded', 'false')
+        }
         edMenu.classList.toggle('hidden', !on)
         moreOp.setAttribute('aria-expanded', on ? 'true' : 'false')
       })
@@ -3112,7 +3215,7 @@ window.UI = (function () {
     const vb = $('#voiceBtn')
     if (vb) vb.addEventListener('click', () => startVoice(editingId))
     const tpb = $('#tplPickBtn')
-    if (tpb) tpb.addEventListener('click', () => openTemplatePicker())
+    if (tpb) tpb.addEventListener('click', () => guardBtn(tpb, () => openTemplatePicker(true)))
     const aiBtn = $('#edAiBtn')
     if (aiBtn) aiBtn.addEventListener('click', () => Lazy.need('smart').then(m => m && m.openAiSheet()))
     const ruleBtn = $('#edRuleBtn')
@@ -3133,7 +3236,7 @@ window.UI = (function () {
     if (noteInput) {
       /* 备注框回车 = 保存（桌面键盘习惯；备注是单行 input，回车别浪费） */
       noteInput.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); const s = $('#edSave'); if (s) s.click() }
+        if (e.key === 'Enter' && !e.isComposing && !e.repeat) { e.preventDefault(); const s = $('#edSave'); if (s) s.click() }
       })
       noteInput.addEventListener('blur', () => {
         if (editingId) return
@@ -3231,7 +3334,7 @@ window.UI = (function () {
     })
     /* Enter 直接保存 */
     amtEl.addEventListener('keydown', e => {
-      if (e.key === 'Enter') { e.preventDefault(); saveEditor(editingId) }
+      if (e.key === 'Enter' && !e.isComposing && !e.repeat) { e.preventDefault(); saveEditor(editingId) }
     })
     /* 桌面端打开时自动聚焦金额并全选，省去一次点击（重绘时不重复抢焦点） */
     if (editorFocusPending) {
@@ -3398,8 +3501,21 @@ window.UI = (function () {
       let msg = duplicate ? '已复制再记一笔（时间取现在，图片不复制）' : editingId ? '已更新' : '已记录'
       if (ruleHits.length) msg += ' · 自动归类：' + ruleHits.join('、')
       if (learnedFix) msg += ' · 已记住「' + learnedFix.kw + '」以后归到' + (S.categoryName(payload.category_id) || '该分类')
-      toast(msg + (partialWarning ? ' · ' + partialWarning : ''))
-      window.App.refresh()
+      /* 保存后仍保留用户的筛选。当前页看不到新记录时给出原因，避免误以为没保存又记一遍。 */
+      const st = window.App.state
+      const checkingList = st.tab === 'home' && st.homeView === 'list' && filterActive(st.filters)
+      const hint = checkingList ? filterSummary(st.filters) : ''
+      const feedback = msg + (partialWarning ? ' · ' + partialWarning : '')
+      toast(feedback)
+      const refreshed = window.App.refresh()
+      if (checkingList && !keepAdding && !partialWarning) {
+        Promise.resolve(refreshed).then(() => {
+          if (st.tab === 'home' && st.homeView === 'list' && hint === filterSummary(st.filters) && filterActive(st.filters) &&
+              !sheetOpen && toastShown === feedback && $('#kwInput') && !st.txns.some(t => t.id === committedId)) {
+            toastShow(msg + ' · 当前列表已筛选，可清空筛选查看')
+          }
+        }).catch(() => {})
+      }
       if (keepAdding && !partialWarning) openEditor(null, payload.txn_type, { accountId: payload.account_id, categoryId: payload.category_id })
       /* 预算阈值提醒（异步执行，不阻塞保存；只在跨过阈值时提示） */
       if (payload.txn_type === 'expense') checkBudgetAlert(F.toCents(amount))
@@ -3442,6 +3558,8 @@ window.UI = (function () {
   /* ---------- 记账模板 ---------- */
   async function saveAsTemplate() {
     syncDraftFromInputs()
+    const amount = String(draft.amount || '').trim() ? evalAmount(draft.amount) : null
+    if (amount !== null && !(amount > 0 && isFinite(amount))) return edFail('请填写有效金额，或留空后再存为模板', 'amtBox')
     const def = draft.note || (draft.categoryId ? S.categoryName(draft.categoryId) : '')
     const name = ((await UI.askText('给这个模板起个名字（如：午饭、地铁通勤）：', def)) || '').trim()
     if (!name) return
@@ -3449,7 +3567,7 @@ window.UI = (function () {
       await S.addTemplate({
         name,
         txn_type: draft.type,
-        amount: draft.amount ? Number(draft.amount) : null,
+        amount,
         account_id: draft.accountId || null,
         to_account_id: draft.type === 'transfer' ? draft.toAccountId : null,
         category_id: draft.type === 'transfer' ? null : draft.categoryId,
@@ -3461,45 +3579,57 @@ window.UI = (function () {
     } catch (e) { toast('保存模板失败') }
   }
 
-  async function applyTemplate(tpl) {
-    draft.type = tpl.txn_type
-    draft.amount = tpl.amount != null ? String(tpl.amount) : ''
-    draft.categoryId = tpl.category_id || null
-    draft.accountId = tpl.account_id || (S.accounts()[0] ? S.accounts()[0].id : null)
-    draft.toAccountId = tpl.to_account_id || (S.accounts()[1] ? S.accounts()[1].id : null)
-    draft.note = tpl.note || ''
-    draft.tags = (tpl.tags || []).join(',')
-    dropDraftFiles()
-    draft.keepAtts = []
-    draft.freq = ''
-    draft.reimbursable = false
-    draft.occurred = F.localInput(new Date())
-    renderEditor(null)
+  /* 模板只预填白名单字段。重新走新建流程，清除上一笔的订单号、报销、凭证和版本。 */
+  function applyTemplate(tpl) {
+    return openEditor(null, tpl.txn_type, {
+      amount: tpl.amount, categoryId: tpl.category_id, accountId: tpl.account_id,
+      toAccountId: tpl.to_account_id, note: tpl.note, tags: tpl.tags,
+    })
   }
 
-  async function openTemplatePicker() {
-    const tpls = await S.listTemplates().catch(() => [])
-    let html = '<div class="sheet-head"><span class="sheet-title">套用模板</span><button id="tplClose" class="btn sm line">关闭</button></div>'
+  async function openTemplatePicker(inline) {
+    const version = sheetVersion
+    const panel = inline && $('#tplPanel')
+    if (inline && !panel) return
+    if (panel && panel.childElementCount) { panel.replaceChildren(); $('#tplPickBtn').setAttribute('aria-expanded', 'false'); return }
+    let tpls
+    try { tpls = await S.listTemplates() } catch (e) { toast('模板加载失败，请重试'); return }
+    if (version !== sheetVersion || editorSaving) return
+    let html = '<div class="sheet-head"><span class="sheet-title">套用模板</span><button id="tplClose" class="btn sm line">' + (inline ? '收起' : '关闭') + '</button></div>'
     if (!tpls.length) {
-      html += '<div class="empty" style="padding:24px"><div class="big">📋</div><div>还没有模板</div><div class="small" style="margin-top:6px">在记账页点「' + ic('star') + ' 存为模板」即可保存常用一笔</div></div>'
+      html += '<div class="empty" style="padding:12px">还没有模板<div class="small" style="margin-top:4px">填好常用的一笔，点「⋯ → 存为模板」</div></div>'
     } else {
       html += tpls.map(t => {
         const cat = t.category_id ? S.categoryName(t.category_id) : ''
-        const amt = t.amount != null ? F.money(F.toCents(t.amount)) + ' · ' : ''
-        return '<div class="list-item" data-tpl="' + t.id + '">' +
-          '<div class="ico">' + ic('star') + '</div>' +
-          '<div class="grow"><div>' + esc(t.name) + '</div>' +
-          '<div class="small muted">' + amt + esc(cat) + (t.note ? ' · ' + esc(t.note) : '') + '</div></div>' +
-          '<button class="btn sm danger" data-tpldel="' + t.id + '">删</button></div>'
+        const acc = t.account_id && S.accounts().find(a => a.id === t.account_id)
+        const symbol = esc(F.currencySym((acc && acc.currency) || 'CNY'))
+        const amt = t.amount != null ? F.moneySym(F.toCents(t.amount), symbol) + ' · ' : ''
+        return '<div class="list-item tpl-item"><button class="tpl-use grow" data-tpl="' + t.id + '">' +
+          '<span class="ico">' + ic('star') + '</span>' +
+          '<span class="grow"><b>' + esc(t.name) + '</b>' +
+          '<span class="small muted">' + (amt ? '<span class="num">' + amt + '</span>' : '') +
+          esc(cat) + (t.note && t.note !== t.name ? ' · ' + esc(t.note) : '') + '</span></span>' +
+          '</button>' + (inline ? '' : '<button class="btn sm line" aria-label="删除模板 ' + esc(t.name) + '" data-tpldel="' + t.id + '">删除</button>') + '</div>'
       }).join('')
     }
-    openSheet(html)
-    $('#tplClose').addEventListener('click', closeSheet)
+    if (inline) {
+      $('#edMenu').classList.add('hidden')
+      $('#edMore').setAttribute('aria-expanded', 'false')
+      panel.innerHTML = html
+      $('#tplPickBtn').setAttribute('aria-expanded', 'true')
+      $('#sheet').scrollTop = 0
+      $('#tplClose').addEventListener('click', () => { panel.replaceChildren(); $('#tplPickBtn').setAttribute('aria-expanded', 'false'); $('#tplPickBtn').focus() })
+    } else {
+      openSheet(html)
+      $('#tplClose').addEventListener('click', closeSheet)
+    }
     $$('#sheet [data-tpl]').forEach(el => {
       el.addEventListener('click', async (e) => {
         if (e.target.hasAttribute('data-tpldel')) return
         const tpl = tpls.find(x => x.id === Number(el.getAttribute('data-tpl')))
-        if (tpl) applyTemplate(tpl)
+        if (!tpl) return
+        if (inline && editorDirty() && !await confirmBox('套用模板会替换未保存的内容，原账目不会改变。', '套用模板')) return
+        if (sheetOpen && el.isConnected) applyTemplate(tpl)
       })
     })
     $$('#sheet [data-tpldel]').forEach(b => {
@@ -3507,7 +3637,9 @@ window.UI = (function () {
         e.stopPropagation()
         if (!await UI.confirm('删除该模板？')) return
         await S.deleteTemplate(Number(b.getAttribute('data-tpldel')))
-        openTemplatePicker()
+        if (!sheetOpen || !b.isConnected) return
+        if (panel) panel.replaceChildren()
+        openTemplatePicker(inline)
       })
     })
   }
